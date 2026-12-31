@@ -16,6 +16,11 @@ install_data(
   install_dir: get_option('datadir') / 'polkit-1' / 'actions',
 )
 
+install_data(
+  'data/icons/hicolor/scalable/actions/adw-entry-edit-symbolic.svg',
+  install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'actions',
+)
+
 python.install_sources(
   files(
     't1touchbar/__init__.py',
@@ -23,12 +28,20 @@ python.install_sources(
     't1touchbar/application.py',
     't1touchbar/window.py',
     't1touchbar/detection.py',
+    't1touchbar/fprintd.py',
     't1touchbar/prefs.py',
+  ),
+  subdir: 't1touchbar',
+  pure: false,
+)
+
+python.install_sources(
+  files(
     't1touchbar/pages/__init__.py',
     't1touchbar/pages/common.py',
     't1touchbar/pages/fingerprints.py',
     't1touchbar/pages/touchbar.py',
   ),
-  subdir: 't1touchbar',
+  subdir: 't1touchbar/pages',
   pure: false,
 )
