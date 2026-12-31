@@ -96,15 +96,22 @@ def _system_bus():
 def get_device():
     """Return the first fprintd device path, or raise FprintdError."""
     _log("GetDevices()")
-    proxy = Gio.DBusProxy.new_sync(
-        _system_bus(),
-        Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES,
-        None,
-        BUS_NAME,
-        MANAGER_PATH,
-        MANAGER_IFACE,
-        None,
-    )
+    try:
+        proxy = Gio.DBusProxy.new_sync(
+            _system_bus(),
+            Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES,
+            None,
+            BUS_NAME,
+            MANAGER_PATH,
+            MANAGER_IFACE,
+            None,
+        )
+    except GLib.Error as e:
+        # Proxy construction triggers dbus activation; a blocked/failed
+        # activation (e.g. masked fprintd.service) lands here.
+        msg, name = _call_error(e)
+        _log(f"GetDevices proxy FAILED: {msg} ({name})")
+        raise FprintdError("GetDevices", msg, name) from e
     try:
         result = proxy.call_sync(
             "GetDevices", None, Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None
@@ -124,15 +131,19 @@ def get_device():
 
 
 def device_proxy(device_path):
-    return Gio.DBusProxy.new_sync(
-        _system_bus(),
-        Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES,
-        None,
-        BUS_NAME,
-        device_path,
-        DEVICE_IFACE,
-        None,
-    )
+    try:
+        return Gio.DBusProxy.new_sync(
+            _system_bus(),
+            Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES,
+            None,
+            BUS_NAME,
+            device_path,
+            DEVICE_IFACE,
+            None,
+        )
+    except GLib.Error as e:
+        msg, name = _call_error(e)
+        raise FprintdError("DBusProxy", msg, name) from e
 
 
 def _call(proxy, method, variant=None, timeout_ms=CALL_TIMEOUT_MS):
