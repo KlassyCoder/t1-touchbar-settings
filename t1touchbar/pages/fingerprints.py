@@ -73,7 +73,29 @@ class EnrollDialog(Adw.Dialog):
         content.append(self.details_expander)
 
         self.finger_entry = Adw.EntryRow(title="Finger name")
-        self.finger_entry.set_text("left-thumb")
+        self.finger_entry.set_text("")
+
+        def _find_entry(w):
+            # libadwaita 1.9 EntryRow wraps a Gtk.Text-based editable,
+            # not a Gtk.Entry - match on the placeholder API instead.
+            if hasattr(w, "set_placeholder_text"):
+                return w
+            c = w.get_first_child()
+            while c:
+                found = _find_entry(c)
+                if found:
+                    return found
+                c = c.get_next_sibling()
+            return None
+
+        def _set_placeholder():
+            # The inner Gtk.Entry only exists once the dialog is mapped.
+            inner = _find_entry(self.finger_entry)
+            if inner is not None:
+                inner.set_placeholder_text("left-middle-finger")
+            return False
+
+        self.connect("map", lambda *_: GLib.idle_add(_set_placeholder))
         content.append(self.finger_entry)
         self.finger_hint = Gtk.Label(xalign=0)
         self.finger_hint.set_markup("e.g. left-middle-finger (any name fprintd accepts)")
