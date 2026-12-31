@@ -5,7 +5,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from t1touchbar.window import Window
 
@@ -13,7 +13,7 @@ from t1touchbar.window import Window
 def _add_icon_search_paths():
     """Make shipped icons (e.g. adw-entry-edit-symbolic, missing from
     Yaru) resolvable in dev runs and user installs."""
-    display = Gtk.Display.get_default()
+    display = Gdk.Display.get_default()
     if display is None:
         return
     theme = Gtk.IconTheme.get_for_display(display)

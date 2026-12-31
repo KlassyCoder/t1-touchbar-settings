@@ -1,4 +1,4 @@
-project('t1-touchbar-settings', version: '0.1.0',
+project('t1-touchbar-settings', 'c', version: '0.1.0',
   meson_version: '>= 1.3')
 
 python = import('python').find_installation('python3')
@@ -21,6 +21,29 @@ install_data(
   install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'actions',
 )
 
+install_data(
+  'data/t1-repair',
+  install_dir: get_option('libdir') / 't1-touchbar-settings',
+  install_mode: 'rwxr-xr-x',
+)
+
+install_data(
+  'data/49-t1-touchbar-settings.rules',
+  install_dir: get_option('datadir') / 'polkit-1' / 'rules.d',
+)
+
+# fp3gen: builds FP3 mirror blobs (needs glib-2.0 dev at build time).
+# If the build fails, t1-repair sync-mirror dies with a clear message and
+# leaves the existing mirror in place.
+glib_dep = dependency('glib-2.0')
+executable(
+  'fp3gen',
+  ['data/fp3gen.c'],
+  dependencies: glib_dep,
+  install_dir: get_option('libdir') / 't1-touchbar-settings',
+  install: true,
+)
+
 python.install_sources(
   files(
     't1touchbar/__init__.py',
@@ -30,6 +53,7 @@ python.install_sources(
     't1touchbar/detection.py',
     't1touchbar/fprintd.py',
     't1touchbar/prefs.py',
+    't1touchbar/repair.py',
   ),
   subdir: 't1touchbar',
   pure: false,

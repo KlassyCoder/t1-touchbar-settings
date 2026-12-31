@@ -16,6 +16,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from t1touchbar import fprintd
 from t1touchbar.pages.common import stack_status_group
+from t1touchbar.repair import RepairGroup, RepairError
 
 FINGER_LABELS = {
     "left-thumb": "Left thumb",
@@ -154,6 +155,7 @@ class EnrollDialog(Adw.Dialog):
 
     def _start(self, finger):
         self._enrolling = True
+        self.page._auth_in_flight = True
         self._cancelled.clear()
         self._proxy = None
         self.finger_entry.set_sensitive(False)
@@ -226,12 +228,14 @@ class EnrollDialog(Adw.Dialog):
         return False
 
     def _finished_ok(self, finger, result):
+        self.page._auth_in_flight = False
         self.page._enroll_succeeded(finger, result)
         self.close()
         return False
 
     def _finished_error(self, err, hint):
         self._enrolling = False
+        self.page._auth_in_flight = False
         self._proxy = None
         self.finger_entry.set_sensitive(True)
         self.enroll_button.set_sensitive(True)
@@ -272,6 +276,9 @@ class FingerprintsPage(Adw.PreferencesPage):
         self.username = fprintd.current_username()
         self.device_path = None
         self.enrolled = []
+        # True while an enroll/verify is in flight: sync-mirror restarts
+        # fprintd and would kill it mid-auth.
+        self._auth_in_flight = False
 
         # Page-level error banner + raw details expander
         self.banner = Adw.Banner()
@@ -319,6 +326,10 @@ class FingerprintsPage(Adw.PreferencesPage):
         self.last_op_row.set_subtitle("none yet")
         self.last_op_group.add(self.last_op_row)
         self.add(self.last_op_group)
+
+        # Phase 3: repair + diagnostics (polkit-gated root actions)
+        self.repair_group = RepairGroup(self)
+        self.add(self.repair_group)
 
         # Stack status (Phase 1 detection)
         self.stack_group = stack_status_group([])
