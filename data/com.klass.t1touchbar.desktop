@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=T1 Touch Bar Settings
+Comment=Touch ID and Touch Bar settings for Apple T1 iBridge Macs on Ubuntu
+Exec=/usr/bin/python3 -m t1touchbar
+Icon=input-touchpad-symbolic
+Terminal=false
+Type=Application
+Categories=GTK;Settings;HardwareSettings;
+Keywords=t1;touchbar;touchid;fingerprint;ibridge;

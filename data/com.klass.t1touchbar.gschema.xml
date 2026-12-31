@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="com.klass.t1touchbar" path="/com/klass/t1touchbar/">
+    <key name="auto-sync-mirror" type="b">
+      <default>false</default>
+      <summary>Sync the fprintd mirror automatically</summary>
+      <description>Regenerate the fprintd mirror file from the active T1 catacomb generation on startup (Phase 3 action, key reserved).</description>
+    </key>
+    <key name="diagnostics-enabled" type="b">
+      <default>false</default>
+      <summary>Enable T1Bridge diagnostics</summary>
+      <description>Set T1BRIDGE_DIAGNOSTICS=1 for the fingerprint broker (Phase 3 action, key reserved).</description>
+    </key>
+  </schema>
+</schemalist>
