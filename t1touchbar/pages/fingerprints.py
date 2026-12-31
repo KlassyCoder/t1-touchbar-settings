@@ -65,6 +65,7 @@ class EnrollDialog(Adw.Dialog):
         content.append(self.banner)
         self.details_expander = Gtk.Expander()
         self.details_expander.set_label("Error details")
+        self.details_expander.set_visible(False)  # only when there is an error
         self.details_label = Gtk.Label(xalign=0)
         self.details_label.set_wrap(True)
         self.details_label.set_selectable(True)
@@ -97,7 +98,6 @@ class EnrollDialog(Adw.Dialog):
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         buttons.set_halign(Gtk.Align.END)
         self.cancel_button = Gtk.Button(label="Cancel")
-        self.cancel_button.set_sensitive(False)
         self.cancel_button.connect("clicked", self._on_cancel_clicked)
         self.enroll_button = Gtk.Button(label="Enroll")
         self.enroll_button.add_css_class("suggested-action")
@@ -118,12 +118,14 @@ class EnrollDialog(Adw.Dialog):
         self.banner.set_title(str(err).split(" | ")[0])
         self.banner.set_revealed(True)
         self.details_label.set_text(text)
+        self.details_expander.set_visible(True)
         self.details_expander.set_expanded(True)
 
     def _clear_error(self):
         self.banner.set_revealed(False)
         self.details_label.set_text("")
         self.details_expander.set_expanded(False)
+        self.details_expander.set_visible(False)
 
     # ---- enrollment ------------------------------------------------------
 
@@ -156,7 +158,7 @@ class EnrollDialog(Adw.Dialog):
         self._proxy = None
         self.finger_entry.set_sensitive(False)
         self.enroll_button.set_sensitive(False)
-        self.cancel_button.set_sensitive(False)  # until claim lands
+        self.cancel_button.set_sensitive(True)
         self.status_row.set_subtitle("claiming device...")
         self._clear_error()
         self._hint_shown = False
@@ -216,7 +218,6 @@ class EnrollDialog(Adw.Dialog):
         GLib.idle_add(self._finished_ok, finger, result)
 
     def _claim_done(self):
-        self.cancel_button.set_sensitive(True)
         self.status_row.set_subtitle("waiting for sensor - place your finger")
         return False
 
@@ -234,15 +235,18 @@ class EnrollDialog(Adw.Dialog):
         self._proxy = None
         self.finger_entry.set_sensitive(True)
         self.enroll_button.set_sensitive(True)
-        self.cancel_button.set_sensitive(False)
         self.status_row.set_subtitle("failed")
         self._set_error(err, hint)
         return False
 
     def _on_cancel_clicked(self, _button):
+        if not self._enrolling:
+            # Nothing running: Cancel just closes the dialog.
+            self.close()
+            return
         proxy = self._proxy
         if proxy is None:
-            self.status_row.set_subtitle("nothing to cancel yet")
+            self.status_row.set_subtitle("stopping...")
             return
         self.cancel_button.set_sensitive(False)
         self.status_row.set_subtitle("stopping...")
@@ -274,6 +278,7 @@ class FingerprintsPage(Adw.PreferencesPage):
         self.banner.set_revealed(False)
         self.details_expander = Gtk.Expander()
         self.details_expander.set_label("Error details")
+        self.details_expander.set_visible(False)  # only when there is an error
         self.details_label = Gtk.Label(xalign=0)
         self.details_label.set_wrap(True)
         self.details_label.set_selectable(True)
@@ -330,6 +335,7 @@ class FingerprintsPage(Adw.PreferencesPage):
         self.banner.set_title(str(err).split(" | ")[0])
         self.banner.set_revealed(True)
         self.details_label.set_text(text)
+        self.details_expander.set_visible(True)
         self.details_expander.set_expanded(True)
         self._set_last_op(f"FAILED: {err}")
 
@@ -337,6 +343,7 @@ class FingerprintsPage(Adw.PreferencesPage):
         self.banner.set_revealed(False)
         self.details_label.set_text("")
         self.details_expander.set_expanded(False)
+        self.details_expander.set_visible(False)
 
     def _set_last_op(self, text):
         self.last_op_row.set_subtitle(text)
