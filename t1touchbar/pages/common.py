@@ -1,52 +1,97 @@
-"""Shared UI bits for the stub pages."""
+"""Shared by both pages: messages, errors, and the "not installed" notice."""
 
-import os
+import gi
 
-from gi.repository import Adw, Gio, Gtk
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
 
-STATE_ICONS = {
-    "ok": "emblem-ok-symbolic",
-    "warn": "dialog-warning-symbolic",
-    "fail": "window-close-symbolic",
-    "info": "dialog-information-symbolic",
-}
+from gi.repository import Adw, Gtk  # noqa: E402
 
-SETUP_DOCS_DIR = "/mnt/shared/ubuntu-setup"
+# (text found in the raw error, lower case) -> what to tell the user.
+# First match wins.
+EXPLANATIONS = (
+    ("printsnotdeletedfromdevice",
+     "The finger was removed from the list, but the Touch ID chip didn't "
+     "confirm it. It may still be stored in the chip."),
+    ("exited 126", "Cancelled. Nothing was changed."),
+    ("exited 127", "Permission was refused. Nothing was changed."),
+    ("enroll-duplicate",
+     "Touch ID already recognises this finger, so it can't be added again."),
+    ("enroll-data-full",
+     "Touch ID is full. Delete a fingerprint before adding another."),
+    ("timed out",
+     "Touch ID didn't respond in time. Keep your finger on the sensor and "
+     "try again."),
+    ("alreadyinuse",
+     "Something else is using Touch ID, such as a password prompt. Close it "
+     "and try again."),
+    ("already claimed",
+     "Something else is using Touch ID, such as a password prompt. Close it "
+     "and try again."),
+    ("permissiondenied", "Permission was refused."),
+    ("getdevices",
+     "Touch ID isn't available. Turn the Mac fully off, then on again."),
+    ("enroll",
+     "Your finger couldn't be added. Try again. If it keeps failing, use "
+     "Start over under Troubleshooting."),
+)
 
 
-def stack_status_group(results):
-    """Adw.PreferencesGroup listing the detection probes."""
-    group = Adw.PreferencesGroup(title="Stack status")
-    for r in results:
-        row = Adw.ActionRow()
-        row.set_title(r["label"])
-        row.set_subtitle(r["detail"])
-        icon = Gtk.Image.new_from_icon_name(STATE_ICONS.get(r["state"], "dialog-information-symbolic"))
-        row.add_suffix(icon)
-        group.add(row)
-    return group
+def explain(err):
+    raw = str(err).lower()
+    for needle, text in EXPLANATIONS:
+        if needle in raw:
+            return text
+    return "Something went wrong. The technical details are below."
 
 
-def not_installed_statuspage():
-    """StatusPage shown when the T1Bridge stack isn't detected."""
-    page = Adw.StatusPage()
-    page.set_icon_name("computer-symbolic")
-    page.set_title("T1Bridge stack not detected")
-    page.set_description(
-        "No iBridge hardware or no T1Bridge installation found. Install the "
-        "T1Bridge stack first (standardagents/t1bridge + t1bridge-ubuntu); "
-        "setup documentation lives in /mnt/shared/ubuntu-setup/ on this "
-        "machine. Use Re-check after installing."
-    )
-    if os.path.isdir(SETUP_DOCS_DIR):
-        button = Gtk.Button(label="Open setup docs")
-        button.set_halign(Gtk.Align.CENTER)
+class Page(Adw.PreferencesPage):
+    """A page with one message line, an error banner and its raw details."""
 
-        def _open(_b):
-            Gio.AppInfo.launch_default_for_uri(
-                "file://" + SETUP_DOCS_DIR, None
-            )
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.banner = Adw.Banner(use_markup=False)
+        self.details_label = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        self.details_label.add_css_class("caption")
+        self.details = Gtk.Expander(label="Technical details",
+                                    child=self.details_label,
+                                    margin_top=6)
+        self.message = Gtk.Label(xalign=0, wrap=True)
+        self.notice = Adw.ActionRow(
+            title="T1Bridge isn't installed or the T1 chip wasn't found",
+            subtitle="This app needs T1Bridge and a MacBook Pro with a T1 "
+                     "chip. If it worked before, turn the Mac fully off, then "
+                     "on again.")
+        # A group hides itself from the layout only as a whole.
+        self.message_group = Adw.PreferencesGroup()
+        for w in (self.banner, self.details, self.message):
+            self.message_group.add(w)
+        self.notice_group = Adw.PreferencesGroup()
+        self.notice_group.add(self.notice)
+        self.notice_group.set_visible(False)
+        self.add(self.notice_group)
+        self.add(self.message_group)
+        self.clear_error()
 
-        button.connect("clicked", _open)
-        page.set_child(button)
-    return page
+    def show_error(self, err):
+        self.banner.set_title(explain(err))
+        self.banner.set_revealed(True)
+        self.details_label.set_text(str(err))
+        self.details.set_visible(True)
+        self.message.set_visible(False)
+        self.message_group.set_visible(True)
+
+    def show_message(self, text):
+        self.message.set_text(text)
+        self.message.set_visible(True)
+        self.message_group.set_visible(True)
+
+    def clear_error(self):
+        self.banner.set_revealed(False)
+        self.details.set_visible(False)
+        self.details.set_expanded(False)
+        self.message.set_visible(False)
+        self.message_group.set_visible(False)
+
+    def set_installed(self, installed):
+        self.notice_group.set_visible(not installed)

@@ -1,9 +1,4 @@
-"""Fingerprints page: list / enroll / delete via fprintd, no silent failures.
-
-Enrollment happens in a modal dialog (name the finger, start, watch status,
-cancel). Every failure surfaces: banner + raw details in the dialog, and a
-persistent last-operation line on the page.
-"""
+"""Fingerprints page: list, add and delete fingers through fprintd."""
 
 import threading
 
@@ -14,245 +9,155 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
-from t1touchbar import fprintd
-from t1touchbar.pages.common import stack_status_group
-from t1touchbar.repair import RepairGroup, RepairError
+from t1touchbar import fprintd, names
+from t1touchbar.pages.common import Page, explain
+from t1touchbar.repair import RepairGroup
 
-FINGER_LABELS = {
-    "left-thumb": "Left thumb",
-    "left-index-finger": "Left index",
-    "left-middle-finger": "Left middle",
-    "left-ring-finger": "Left ring",
-    "left-pinky-finger": "Left pinky",
-    "right-thumb": "Right thumb",
-    "right-index-finger": "Right index",
-    "right-middle-finger": "Right middle",
-    "right-ring-finger": "Right ring",
-    "right-pinky-finger": "Right pinky",
+SCAN_HINTS = {
+    "enroll-retry-scan": "That didn't read. Touch the sensor again.",
+    "enroll-swipe-too-short": "Too quick. Hold your finger there a little "
+                              "longer.",
+    "enroll-finger-not-centered": "Centre your finger on the sensor and try "
+                                  "again.",
+    "enroll-remove-and-retry": "Lift your finger, then touch the sensor "
+                               "again.",
 }
 
 
-def finger_label(finger):
-    return FINGER_LABELS.get(finger, finger.replace("-", " ").title())
-
-
 class EnrollDialog(Adw.Dialog):
-    """Modal: type a finger name, enroll, watch EnrollStatus, cancel."""
+    """Name a fingerprint, then touch the sensor until it is learned."""
 
     def __init__(self, page):
-        super().__init__()
-        self.set_content_width(460)
-        self.set_content_height(340)
+        super().__init__(title="Add a Fingerprint", content_width=440)
         self.page = page
-        self.username = page.username
         self._proxy = None
         self._cancelled = threading.Event()
         self._enrolling = False
+        self._scans = 0
 
-        toolbar = Adw.ToolbarView()
-        header = Adw.HeaderBar()
-        self.set_title("Enroll finger")
-        toolbar.add_top_bar(header)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                      margin_start=18, margin_end=18, margin_top=12,
+                      margin_bottom=18)
 
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        content.set_margin_start(18)
-        content.set_margin_end(18)
-        content.set_margin_top(18)
-        content.set_margin_bottom(18)
+        group = Adw.PreferencesGroup()
+        self.name_row = Adw.EntryRow(title="Name",
+                                     text=names.suggest(page.enrolled))
+        self.name_row.connect("entry-activated", self._on_start_clicked)
+        group.add(self.name_row)
+        box.append(group)
 
-        # Error banner + raw details (no silent failures in here either)
-        self.banner = Adw.Banner()
-        self.banner.set_revealed(False)
-        content.append(self.banner)
-        self.details_expander = Gtk.Expander()
-        self.details_expander.set_label("Error details")
-        self.details_expander.set_visible(False)  # only when there is an error
-        self.details_label = Gtk.Label(xalign=0)
-        self.details_label.set_wrap(True)
-        self.details_label.set_selectable(True)
-        self.details_expander.set_child(self.details_label)
-        content.append(self.details_expander)
+        self.status = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.status.set_text("Give it any name you like, then select Start.")
+        box.append(self.status)
 
-        self.finger_entry = Adw.EntryRow(title="Finger name")
-        self.finger_entry.set_text("")
-        content.append(self.finger_entry)
-        self.finger_hint = Gtk.Label(xalign=0)
-        self.finger_hint.set_markup("e.g. left-middle-finger (any name fprintd accepts)")
-        self.finger_hint.add_css_class("dim-label")
-        self.finger_hint.add_css_class("caption")
-        content.append(self.finger_hint)
+        self.details_label = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        self.details_label.add_css_class("caption")
+        self.details = Gtk.Expander(label="Technical details",
+                                    child=self.details_label, visible=False)
+        box.append(self.details)
 
-        self.status_row = Adw.ActionRow()
-        self.status_row.set_title("Status")
-        self.status_row.set_subtitle("idle")
-        content.append(self.status_row)
-
-        self.info_label = Gtk.Label(xalign=0)
-        self.info_label.set_wrap(True)
-        self.info_label.set_markup(
-            "Place the finger on the sensor as soon as enrollment starts. "
-            "No finger on the sensor = timeout error."
-        )
-        self.info_label.add_css_class("dim-label")
-        content.append(self.info_label)
-
-        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        buttons.set_halign(Gtk.Align.END)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         self.cancel_button = Gtk.Button(label="Cancel")
         self.cancel_button.connect("clicked", self._on_cancel_clicked)
-        self.enroll_button = Gtk.Button(label="Enroll")
-        self.enroll_button.add_css_class("suggested-action")
-        self.enroll_button.connect("clicked", self._on_enroll_clicked)
+        self.start_button = Gtk.Button(label="Start")
+        self.start_button.add_css_class("suggested-action")
+        self.start_button.connect("clicked", self._on_start_clicked)
         buttons.append(self.cancel_button)
-        buttons.append(self.enroll_button)
-        content.append(buttons)
+        buttons.append(self.start_button)
+        box.append(buttons)
 
-        toolbar.set_content(content)
+        toolbar = Adw.ToolbarView(content=box)
+        toolbar.add_top_bar(Adw.HeaderBar())
         self.set_child(toolbar)
         # Escape or the close button must not leave an enrollment running.
         self.connect("closed", self._on_closed)
 
-    # ---- error surfacing -------------------------------------------------
-
-    def _set_error(self, err, hint=None):
-        text = str(err)
-        if hint:
-            text += "\n\n" + hint
-        self.banner.set_title(str(err).split(" | ")[0])
-        self.banner.set_revealed(True)
-        self.details_label.set_text(text)
-        self.details_expander.set_visible(True)
-        self.details_expander.set_expanded(True)
-
-    def _clear_error(self):
-        self.banner.set_revealed(False)
-        self.details_label.set_text("")
-        self.details_expander.set_expanded(False)
-        self.details_expander.set_visible(False)
-
     # ---- enrollment ------------------------------------------------------
 
-    def _on_enroll_clicked(self, _button):
-        if self._enrolling:
-            return
-        finger = self.finger_entry.get_text().strip()
-        if not finger:
-            self._set_error(
-                fprintd.FprintdError(
-                    "chooser",
-                    "finger name is empty - type one like left-middle-finger",
-                )
-            )
-            return
-        if finger in self.page.enrolled:
-            self._set_error(
-                fprintd.FprintdError(
-                    "enroll",
-                    f"{finger_label(finger)} is already enrolled - delete "
-                    "it first or use another name",
-                )
-            )
-            return
-        self._start(finger)
+    def _on_start_clicked(self, _button):
+        if not self._enrolling:
+            self._start(self.name_row.get_text().strip()
+                        or names.suggest(self.page.enrolled))
 
-    def _start(self, finger):
+    def _start(self, name):
+        slot = names.pick_slot(name, self.page.enrolled)
         self._enrolling = True
-        self.page._auth_in_flight = True
+        self.page.enrolling = True
         self._cancelled.clear()
         self._proxy = None
-        self.finger_entry.set_sensitive(False)
-        self.enroll_button.set_sensitive(False)
+        self._scans = 0
+        self.name_row.set_sensitive(False)
+        self.start_button.set_sensitive(False)
         self.cancel_button.set_sensitive(True)
-        self.status_row.set_subtitle("claiming device...")
-        self._clear_error()
-        self._hint_shown = False
-        GLib.timeout_add(15_000, self._no_activity_hint)
-        thread = threading.Thread(
-            target=self._worker, args=(finger,), daemon=True
-        )
-        thread.start()
+        self.details.set_visible(False)
+        self.status.set_text("Getting the sensor ready…")
+        threading.Thread(target=self._worker, args=(slot, name),
+                         daemon=True).start()
 
-    def _no_activity_hint(self):
-        # fprintd on T1 can end enrollment silently when no finger is
-        # present (no EnrollStatus at all). Don't leave the user staring
-        # at "waiting" for the full timeout.
-        if self._enrolling and not self._hint_shown:
-            self._hint_shown = True
-            self.status_row.set_subtitle(
-                "no sensor activity for 15s - place a finger on the sensor; "
-                "if nothing happens, fprintd may have given up already: "
-                "Cancel and retry"
-            )
-        return False  # one-shot
-
-    def _worker(self, finger):
-        def on_status(status):
-            GLib.idle_add(self._set_status, str(status))
-
+    def _worker(self, slot, name):
         def on_claim(proxy):
             self._proxy = proxy
-            GLib.idle_add(self._claim_done)
+            GLib.idle_add(self._ready)
 
         try:
-            result = fprintd.enroll(
-                self.username,
-                finger,
+            fprintd.enroll(
+                self.page.username, slot,
                 device_path=self.page.device_path,
-                status_cb=on_status,
-                on_claim=on_claim,
-                cancelled=self._cancelled,
-            )
+                status_cb=lambda s: GLib.idle_add(self._scan_result, s),
+                on_claim=on_claim, cancelled=self._cancelled)
         except fprintd.FprintdError as e:
-            low = str(e).lower()
-            hint = None
-            if "cancelled" in low:
-                hint = "Enrollment stopped. Pick another name or retry."
-            elif "keybag" in low or "unknown" in low:
-                hint = ("Keybag bootstrap problem? Restart the broker and "
-                        "retry: sudo systemctl restart t1-touchid-auth")
-            elif "timed out" in low:
-                hint = ("No finger on the sensor during the whole window, "
-                        "or fprintd hung. Place a finger on the sensor and "
-                        "retry.")
-            elif "claim" in low or "busy" in low:
-                hint = ("Another process is holding the sensor (a sudo "
-                        "prompt or GNOME Settings). Close it and retry.")
-            GLib.idle_add(self._finished_error, e, hint)
+            GLib.idle_add(self._finished_error, e)
             return
-        GLib.idle_add(self._finished_ok, finger, result)
+        GLib.idle_add(self._finished_ok, slot, name)
 
-    def _claim_done(self):
-        self.status_row.set_subtitle("waiting for sensor - place your finger")
+    def _ready(self):
+        if not self._cancelled.is_set():
+            self.status.set_text(
+                "Touch the sensor at the right end of the Touch Bar.")
         return False
 
-    def _set_status(self, status):
-        self.status_row.set_subtitle(status)
+    def _scan_result(self, result):
+        if result == "enroll-stage-passed":
+            self._scans += 1
+            self.status.set_text(
+                f"Good. Lift your finger and touch again. ({self._scans} "
+                f"{'scan' if self._scans == 1 else 'scans'} so far)")
+        elif result in SCAN_HINTS:
+            self.status.set_text(SCAN_HINTS[result])
         return False
 
-    def _finished_ok(self, finger, result):
+    def _finished_ok(self, slot, name):
+        names.put(slot, name)
         self._enrolling = False
-        self.page._auth_in_flight = False
-        self.page._enroll_succeeded(finger, result)
+        self.page.enrolling = False
+        self.page.clear_error()
+        self.page.show_message(f"\u201c{name}\u201d added.")
+        self.page.refresh()
         self.close()
         return False
 
-    def _finished_error(self, err, hint):
+    def _finished_error(self, err):
         self._enrolling = False
-        self.page._auth_in_flight = False
+        self.page.enrolling = False
         self._proxy = None
-        self.finger_entry.set_sensitive(True)
-        self.enroll_button.set_sensitive(True)
+        self.name_row.set_sensitive(True)
+        self.start_button.set_sensitive(True)
         self.cancel_button.set_sensitive(True)
-        self.status_row.set_subtitle("failed")
-        self._set_error(err, hint)
+        if self._cancelled.is_set():
+            self.status.set_text("Stopped. Nothing was added.")
+        else:
+            self.status.set_text(explain(err))
+            self.details_label.set_text(str(err))
+            self.details.set_visible(True)
         return False
 
+    # ---- cancel ----------------------------------------------------------
+
     def _on_cancel_clicked(self, _button):
-        if not self._enrolling:
-            # Nothing running: Cancel just closes the dialog.
+        if self._enrolling:
+            self._stop()
+        else:
             self.close()
-            return
-        self._stop()
 
     def _on_closed(self, _dialog):
         if self._enrolling:
@@ -262,235 +167,174 @@ class EnrollDialog(Adw.Dialog):
         if self._cancelled.is_set():
             return
         self.cancel_button.set_sensitive(False)
-        self.status_row.set_subtitle("stopping...")
-        proxy = self._proxy
-        if proxy is None:
+        self.status.set_text("Stopping…")
+        if self._proxy is None:
             # Sensor not claimed yet: enroll() checks this before it starts.
             self._cancelled.set()
             return
-        thread = threading.Thread(
-            target=self._cancel_worker, args=(proxy,), daemon=True
-        )
-        thread.start()
+        threading.Thread(target=self._cancel_worker, args=(self._proxy,),
+                         daemon=True).start()
 
     def _cancel_worker(self, proxy):
         try:
             fprintd.cancel(proxy, self._cancelled)
-        except fprintd.FprintdError as e:
-            GLib.idle_add(self._set_status, f"EnrollStop FAILED: {e}")
-        # enroll() sees the cancelled event and raises promptly; the
-        # normal completion path reports it here as an error.
+        except fprintd.FprintdError:
+            pass  # logged; enroll() sees the event and cleans up
 
 
-class FingerprintsPage(Adw.PreferencesPage):
-    """Phase 2: enroll/list/delete via fprintd. Every failure surfaces."""
-
+class FingerprintsPage(Page):
     def __init__(self):
-        super().__init__(title="Fingerprints", icon_name="auth-fingerprint-symbolic")
+        super().__init__(title="Fingerprints",
+                         icon_name="auth-fingerprint-symbolic")
         self.username = fprintd.current_username()
         self.device_path = None
         self.enrolled = []
-        # True while an enroll/verify is in flight: sync-mirror restarts
-        # fprintd and would kill it mid-auth.
-        self._auth_in_flight = False
+        # Repairs restart the Touch ID services, so they wait for this.
+        self.enrolling = False
+        self._list_failed = False
 
-        # Page-level error banner + raw details expander
-        self.banner = Adw.Banner()
-        self.banner.set_revealed(False)
-        self.details_expander = Gtk.Expander()
-        self.details_expander.set_label("Error details")
-        self.details_expander.set_visible(False)  # only when there is an error
-        self.details_label = Gtk.Label(xalign=0)
-        self.details_label.set_wrap(True)
-        self.details_label.set_selectable(True)
-        self.details_expander.set_child(self.details_label)
-        self.banner_group = Adw.PreferencesGroup()
-        self.banner_group.add(self.banner)
-        self.banner_group.add(self.details_expander)
-        self.add(self.banner_group)
-
-        # Enrolled fingers + enroll button
-        self.enrolled_group = Adw.PreferencesGroup(title="Enrolled fingerprints")
-        self.enroll_row = Adw.ActionRow()
-        self.enroll_row.set_title("Enroll a finger")
-        self.enroll_row.set_subtitle(
-            "Opens a dialog to name the finger and start enrollment"
-        )
-        self.enroll_button = Gtk.Button(label="Enroll finger")
-        self.enroll_button.add_css_class("suggested-action")
-        self.enroll_button.connect("clicked", self._on_enroll_clicked)
-        self.enroll_row.add_suffix(self.enroll_button)
-        self.enrolled_group.add(self.enroll_row)
-
-        self.enrolled_placeholder = Adw.StatusPage()
-        self.enrolled_placeholder.set_icon_name("auth-fingerprint-symbolic")
-        self.enrolled_placeholder.set_title("No fingerprints enrolled")
-        self.enrolled_placeholder.set_description(
-            "Enroll a finger above. Enrollment and verification need "
-            "physical contact with the sensor while the operation runs."
-        )
-        self.enrolled_group.add(self.enrolled_placeholder)
-        self.add(self.enrolled_group)
+        self.fingers_group = Adw.PreferencesGroup(
+            title="Your fingerprints",
+            description="Use these for admin prompts and sudo. Your password "
+                        "always works too. Touch ID on this Mac holds up to "
+                        f"{names.MAX_FINGERPRINTS} fingerprints.")
+        self.add_button = Gtk.Button(label="Add…",
+                                     valign=Gtk.Align.CENTER)
+        self.add_button.add_css_class("suggested-action")
+        self.add_button.connect("clicked", self._on_add_clicked)
+        self.fingers_group.set_header_suffix(self.add_button)
+        self.empty_row = Adw.ActionRow(title="No fingerprints yet")
+        self.fingers_group.add(self.empty_row)
         self._finger_rows = []
+        self.add(self.fingers_group)
 
-        # Last operation line (persistent; survives banner dismissal)
-        self.last_op_group = Adw.PreferencesGroup()
-        self.last_op_row = Adw.ActionRow()
-        self.last_op_row.set_title("Last operation")
-        self.last_op_row.set_subtitle("none yet")
-        self.last_op_group.add(self.last_op_row)
-        self.add(self.last_op_group)
-
-        # Phase 3: repair + diagnostics (polkit-gated root actions)
         self.repair_group = RepairGroup(self)
         self.add(self.repair_group)
-
-        # Stack status (Phase 1 detection)
-        self.stack_group = stack_status_group([])
-        self.add(self.stack_group)
-
         self._refresh_fingers()
 
-    # ---- error surfacing -------------------------------------------------
+    def refresh(self):
+        if self.enrolling:
+            return
+        self._refresh_fingers()
+        self.repair_group.refresh()
 
-    def _set_error(self, err, hint=None):
-        text = str(err)
-        if hint:
-            text += "\n\n" + hint
-        self.banner.set_title(str(err).split(" | ")[0])
-        self.banner.set_revealed(True)
-        self.details_label.set_text(text)
-        self.details_expander.set_visible(True)
-        self.details_expander.set_expanded(True)
-        self._set_last_op(f"FAILED: {err}")
+    def set_busy(self, busy):
+        self.fingers_group.set_sensitive(not busy)
 
-    def _clear_error(self):
-        self.banner.set_revealed(False)
-        self.details_label.set_text("")
-        self.details_expander.set_expanded(False)
-        self.details_expander.set_visible(False)
+    # ---- list ------------------------------------------------------------
 
-    def _set_last_op(self, text):
-        self.last_op_row.set_subtitle(text)
+    def _refresh_fingers(self):
+        threading.Thread(target=self._list_worker, daemon=True).start()
 
-    # ---- data ------------------------------------------------------------
-
-    def _refresh_fingers(self, keep_error=False):
-        thread = threading.Thread(target=self._list_worker,
-                                  args=(keep_error,), daemon=True)
-        thread.start()
-
-    def _list_worker(self, keep_error):
+    def _list_worker(self):
         try:
             self.device_path = fprintd.get_device()
             fingers = fprintd.list_fingers(self.username, self.device_path)
         except fprintd.FprintdError as e:
-            hint = None
-            if e.method == "GetDevices":
-                hint = ("The T1 chip is not being claimed by fprintd. Check "
-                        "'sudo t1bridge status' and t1-touchid-auth.")
-            GLib.idle_add(self._show_list_error, e, hint)
+            GLib.idle_add(self._show_list_error, e)
             return
-        GLib.idle_add(self._show_fingers, fingers, keep_error)
+        GLib.idle_add(self._show_fingers, fingers)
 
-    def _show_list_error(self, err, hint):
-        self._set_error(err, hint)
+    def _show_list_error(self, err):
+        self._list_failed = True
+        self.show_error(err)
         return False
 
-    def _show_fingers(self, fingers, keep_error=False):
-        if not keep_error:
-            self._clear_error()
+    def _show_fingers(self, fingers):
+        if self._list_failed:
+            self._list_failed = False
+            self.clear_error()
         self.enrolled = list(fingers)
-        # Remove only the rows we added (iterating the group hits Adw
-        # internal wrappers that are not direct children).
         for row in self._finger_rows:
-            self.enrolled_group.remove(row)
+            self.fingers_group.remove(row)
         self._finger_rows = []
-        if not fingers:
-            self.enrolled_placeholder.set_visible(True)
-        else:
-            self.enrolled_placeholder.set_visible(False)
-            for finger in fingers:
-                row = Adw.ActionRow()
-                row.set_title(finger_label(finger))
-                row.set_subtitle(finger)
-                delete_btn = Gtk.Button(icon_name="user-trash-symbolic")
-                delete_btn.set_tooltip_text("Delete this fingerprint")
-                delete_btn.connect("clicked", self._on_delete_clicked, finger)
-                row.add_suffix(delete_btn)
-                self.enrolled_group.add(row)
-                self._finger_rows.append(row)
+        self.empty_row.set_visible(not fingers)
+        self.add_button.set_sensitive(len(fingers) < names.MAX_FINGERPRINTS)
+        for finger in fingers:
+            row = Adw.ActionRow(title=names.get(finger), use_markup=False)
+            for icon, tip, handler in (
+                    ("document-edit-symbolic", "Rename",
+                     self._on_rename_clicked),
+                    ("user-trash-symbolic", "Delete",
+                     self._on_delete_clicked)):
+                button = Gtk.Button(icon_name=icon, tooltip_text=tip,
+                                    valign=Gtk.Align.CENTER)
+                button.add_css_class("flat")
+                button.connect("clicked", handler, finger)
+                row.add_suffix(button)
+            self.fingers_group.add(row)
+            self._finger_rows.append(row)
         return False
 
-    # ---- enroll (modal) ----------------------------------------------------
+    # ---- rename ----------------------------------------------------------
 
-    def _on_enroll_clicked(self, _button):
-        dialog = EnrollDialog(self)
+    def _on_rename_clicked(self, _button, finger):
+        entry = Gtk.Entry(text=names.get(finger), activates_default=True)
+        dialog = Adw.AlertDialog(heading="Rename Fingerprint",
+                                 extra_child=entry)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("rename", "Rename")
+        dialog.set_response_appearance(
+            "rename", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("rename")
+        dialog.set_close_response("cancel")
+        dialog.set_focus(entry)
+        entry.connect("changed", lambda e: dialog.set_response_enabled(
+            "rename", bool(e.get_text().strip())))
+        dialog.connect("response", self._on_rename_response, entry, finger)
         dialog.present(self.get_root())
 
-    def _enroll_succeeded(self, finger, result):
-        self._clear_error()
-        self._set_last_op(
-            f"Enrolled {finger_label(finger)} (final status: {result!r})"
-        )
-        self._refresh_fingers()
+    def _on_rename_response(self, _dialog, response, entry, finger):
+        if response == "rename":
+            names.put(finger, entry.get_text())
+            self._show_fingers(self.enrolled)
+
+    # ---- add -------------------------------------------------------------
+
+    def _on_add_clicked(self, _button):
+        self.clear_error()
+        EnrollDialog(self).present(self.get_root())
 
     # ---- delete ----------------------------------------------------------
 
     def _on_delete_clicked(self, _button, finger):
+        body = "You can add it again later."
+        if len(self.enrolled) == 1:
+            body = ("This is your only fingerprint. You'll use your password "
+                    "until you add another.")
         dialog = Adw.AlertDialog(
-            heading=f"Delete {finger_label(finger)}?",
-            body=("Removes this finger from the T1 chip and from the list. "
-                  "To use it again you need to enroll it again."),
-        )
+            heading=f"Delete \u201c{names.get(finger)}\u201d?", body=body)
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("delete", "Delete")
         dialog.set_response_appearance(
-            "delete", Adw.ResponseAppearance.DESTRUCTIVE
-        )
+            "delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
         dialog.connect("response", self._on_delete_response, finger)
         dialog.present(self.get_root())
 
-    def _on_delete_response(self, dialog, response, finger):
+    def _on_delete_response(self, _dialog, response, finger):
         if response != "delete":
             return
-        thread = threading.Thread(
-            target=self._delete_worker, args=(finger,), daemon=True
-        )
-        thread.start()
+        self.clear_error()
+        self.set_busy(True)
+        threading.Thread(target=self._delete_worker, args=(finger,),
+                         daemon=True).start()
 
     def _delete_worker(self, finger):
         try:
             fprintd.delete_finger(finger, self.device_path, self.username)
+            err = None
         except fprintd.FprintdError as e:
-            hint = None
-            if "printsnotdeletedfromdevice" in str(e).lower():
-                hint = ("The finger was removed from the list, but the T1 "
-                        "chip did not confirm deleting it. It may still be "
-                        "stored in the chip.")
-            elif "noenrolledprints" in str(e).lower() or "no fingerprints" in str(e).lower():
-                hint = "The list is stale - refreshing."
-            GLib.idle_add(self._delete_finished_error, e, hint)
-            return
-        GLib.idle_add(self._delete_finished_ok, finger)
+            err = e
+        GLib.idle_add(self._delete_finished, finger, err)
 
-    def _delete_finished_ok(self, finger):
-        self._clear_error()
-        self._set_last_op(
-            f"Deleted {finger_label(finger)} from the T1 chip and the list."
-        )
-        self._refresh_fingers()
+    def _delete_finished(self, finger, err):
+        self.set_busy(False)
+        if err:
+            self.show_error(err)
+        else:
+            self.show_message(f"\u201c{names.get(finger)}\u201d deleted.")
+            names.put(finger, "")
+        self.refresh()
         return False
-
-    def _delete_finished_error(self, err, hint):
-        # keep_error: the list reload would otherwise clear this at once
-        self._refresh_fingers(keep_error=True)
-        self._set_error(err, hint)
-        return False
-
-    # ---- phase 1 integration ---------------------------------------------
-
-    def update_detection(self, results, stack_installed):
-        self.remove(self.stack_group)
-        self.stack_group = stack_status_group(results)
-        self.add(self.stack_group)

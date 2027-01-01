@@ -13,12 +13,12 @@ settings + repair surface for that stack.
 
 ## Install
 
-The T1Bridge stack itself comes first (see
-`/mnt/shared/ubuntu-setup/touch-id/` and the `t1bridge-touchid-ubuntu`
-runbook). Then:
+Install T1Bridge first, for example with
+[macbookpro13-2-ubuntu](https://github.com/KlassyCoder/macbookpro13-2-ubuntu).
+Then:
 
 ```sh
-sudo apt install ./t1-touchbar-settings_0.1.2_amd64.deb
+sudo apt install ./t1-touchbar-settings_0.1.5_amd64.deb
 ```
 
 Requires python3-gi, GTK4 + libadwaita GIRs, and fprintd (all standard
@@ -26,68 +26,44 @@ on a GNOME desktop). The repair actions run as root through polkit: a
 shipped rule (`/etc/polkit-1/rules.d/49-t1-touchbar-settings.rules`, a
 conffile) grants the active local session user passwordless execution of
 the installed `t1-repair` helper, which covers status, mirror sync,
-diagnostics, brightness and service restarts. Anything that erases or
+diagnostics and service restarts. Anything that erases or
 overwrites Touch ID data or changes system files goes through
 `t1-repair-admin` and always asks for a password, as do copies run from the
 source folder.
 
 ## Pages
 
+Each page says whether anything is wrong and offers a fix. Errors are
+explained in plain words, with the raw output under "Technical details".
+
 ### Fingerprints
 
-- Enrolled fingers via fprintd D-Bus (`ListEnrolledFingers`), enroll via
-  a modal dialog (name the finger, watch EnrollStatus, cancel), delete
-  via `DeleteEnrolledFinger`, which removes the finger from both the T1
-  chip and the fprintd mirror.
-- Every failure surfaces: banner + raw D-Bus error (method, error name,
-  message) + a persistent last-operation line. No silent failures.
-- **Repair & diagnostics** (polkit-gated):
-  - Stack state: chip identities (broker C_LIST) vs fprintd mirror files
-    vs fprintd's D-Bus view, with explicit SPLIT-BRAIN and
-    missing-template flags.
-  - Sync mirror: regenerate the FP3 mirror blobs from the active catacomb
-    generation (fixes "sudo silently skips the fingerprint prompt").
-  - Per-generation: Make active / Restore keybag. Last resort: these copy
-    files from one generation over the active one, and generations are
-    matched sets, so mixing them can break Touch ID. Both ask first and
-    save a backup in `/var/lib/t1bridge/touch-id/t1-repair-backups`. On the
-    command line they need `--confirm`.
-  - Wipe & re-enroll: escape hatch for the LoadMaster 0x8002 state. Also
-    moves the fprintd mirror aside.
-  - Diagnostics toggle: T1BRIDGE_DIAGNOSTICS=1 for the broker.
-  - Auto-sync option (GSettings `auto-sync-mirror`): on startup, sync the
-    mirror automatically when it is missing while the chip has identities.
+- Add, rename and delete fingerprints. Names are free text and kept by this
+  app; fprintd and GNOME Settings show their own fixed finger names.
+- T1Bridge allows three fingerprints and refuses a finger it already
+  recognises.
+- Deleting removes the fingerprint from both the T1 chip and Ubuntu's list.
+- **Repair the fingerprint list** appears only when Ubuntu's list and the chip
+  disagree. It rebuilds the list from the chip.
+- **Start over** removes all fingerprints, for when adding or using a finger
+  keeps failing. The old data is kept as `catacombs.broken.<time>`.
+- **Detailed logging** sets `T1BRIDGE_DIAGNOSTICS=1`. Read the result with
+  `journalctl -u t1-touchid-auth`.
 
 ### Touch Bar
 
-- Service health: touchbar-t1, t1-touchbar-hw, t1bridge-import,
-  t1-touchid-auth, fprintd - with activation-aware annotations (the
-  broker and fprintd idle-exit by design; an inactive t1-touchbar-hw
-  means a blank bar).
-- Boot health: verdict from the current boot's journal (dev-dri-touchbar
-  timeouts, ordering cycles) + a check that touchbar-t1.service carries
-  the ordering-cycle fix.
-- Device checks: /dev/dri/touchbar, iBridge USB configuration (2 = ok,
-  0 = lost the usbmuxd race), backlight inventory.
-- Brightness: keyboard backlight level, display backlight (acpi_video0)
-  with an ambiguity warning when appletb_backlight is registered
-  alongside it (that combination silently disables the display-brightness
-  slot unless the renderer binary is patched), and a working slider.
-- Recovery actions: run touchbar-t1-setup (idempotent bring-up), restart
-  t1-touchbar-hw, switch the iBridge to config 2, install/repair the
-  usbmuxd udev shadow rule, remove the legacy tiny-dfr renderer.
+- **Restart** restarts `t1-touchbar-hw`. **Set up again** runs
+  `touchbar-t1-setup`.
+- Two fixes appear only when needed: the udev rule that stops usbmuxd from
+  blanking the bar at startup, and removal of the old tiny-dfr program.
 
-## Failure modes covered
+## Command line
 
-| Symptom | Cause | Fix |
-|---|---|---|
-| sudo skips fingerprint prompt entirely | fprintd mirror missing | Sync mirror |
-| sudo flashes then password | empty chip keybag / policy wiped | Wipe & re-enroll |
-| verify works, master reload fails (LoadMaster 0x8002) | pre-reprogram keybag blob | Wipe & re-enroll |
-| GNOME Settings shows no fingerprints but sudo works | chip/mirror split-brain | Sync mirror |
-| Touch Bar blank at boot | usbmuxd config-zeroing race | udev shadow rule + config-2 switch |
-| Touch Bar blank after suspend/renderer loss | t1-touchbar-hw dead | Restart t1-touchbar-hw |
-| ~90s boot stall | touchbar-t1 ordering cycle | unit-file check + fix |
+`t1-repair` has a few extra commands for experts. Run
+`sudo /usr/lib/t1-touchbar-settings/t1-repair status` for the full state.
+`fix-active-meta` and `restore-keybag` copy files between T1Bridge's saved
+snapshots and can break Touch ID, so they need `--confirm` and save a backup
+first. They are deliberately not in the app.
 
 ## Tests
 
@@ -109,5 +85,4 @@ gi).
 
 - T1Bridge stack: https://github.com/standardagents/t1bridge
 - Ubuntu packaging: https://github.com/nonderbe/t1bridge-ubuntu
-- Setup runbook: /mnt/shared/ubuntu-setup/touch-id/ (and the
-  t1bridge-touchid-ubuntu skill)
+- Setup and troubleshooting: https://github.com/KlassyCoder/macbookpro13-2-ubuntu

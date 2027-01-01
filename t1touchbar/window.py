@@ -1,11 +1,9 @@
-import threading
-
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gtk  # noqa: E402
 
 from t1touchbar import detection
 from t1touchbar.pages.fingerprints import FingerprintsPage
@@ -65,8 +63,8 @@ class Window(Adw.ApplicationWindow):
 
         header = Adw.HeaderBar()
         recheck = Gtk.Button(icon_name="view-refresh-symbolic")
-        recheck.set_tooltip_text("Re-check stack")
-        recheck.connect("clicked", lambda _: self.run_detection())
+        recheck.set_tooltip_text("Check again")
+        recheck.connect("clicked", lambda _: self.refresh())
         header.pack_end(recheck)
 
         toolbar = Adw.ToolbarView()
@@ -74,8 +72,7 @@ class Window(Adw.ApplicationWindow):
         toolbar.set_content(split)
         self.set_content(toolbar)
 
-        self._detection_results = None
-        self.run_detection()
+        self._check_installed()
 
     def _on_nav_selected(self, listbox, row):
         if row is None:
@@ -85,16 +82,12 @@ class Window(Adw.ApplicationWindow):
         if 0 <= idx < len(names):
             self.stack.set_visible_child_name(names[idx])
 
-    def run_detection(self):
-        thread = threading.Thread(target=self._detect, daemon=True)
-        thread.start()
-
-    def _detect(self):
-        results, stack_installed = detection.detect_all()
-        GLib.idle_add(self._apply_detection, results, stack_installed)
-
-    def _apply_detection(self, results, stack_installed):
-        self._detection_results = results
+    def _check_installed(self):
+        installed = detection.stack_installed()
         for page in self.pages:
-            page.update_detection(results, stack_installed)
-        return False  # one-shot idle callback
+            page.set_installed(installed)
+
+    def refresh(self):
+        self._check_installed()
+        for page in self.pages:
+            page.refresh()

@@ -13,8 +13,6 @@ fprintd 1.94 API (verified against this machine):
            EnrollStart(s finger_name)   (void; progress via EnrollStatus)
            EnrollStop()                 (void)
            EnrollStatus(s result, b done) signal
-  No SupportedFingers property on this version - callers fall back to
-  DEFAULT_FINGERS.
 
 Claim is per-D-Bus-connection: claim() returns the proxy and every
 subsequent call on that device (including Release) must go through the
@@ -42,14 +40,6 @@ LOG_PATH = os.path.join(LOG_DIR, "fprintd.log")
 # Generous: fprintd is dbus-activated, first call may block on activation.
 CALL_TIMEOUT_MS = 15_000
 ENROLL_TIMEOUT_MS = 120_000
-
-DEFAULT_FINGERS = [
-    "left-thumb", "left-index-finger", "left-middle-finger",
-    "left-ring-finger", "left-pinky-finger",
-    "right-thumb", "right-index-finger", "right-middle-finger",
-    "right-ring-finger", "right-pinky-finger",
-]
-
 
 class FprintdError(Exception):
     def __init__(self, method, message, dbus_name=None):
@@ -164,40 +154,18 @@ def _call(proxy, method, variant=None, timeout_ms=CALL_TIMEOUT_MS):
 def list_fingers(username, device_path=None):
     _log(f"ListEnrolledFingers({username!r})")
     device_path = device_path or get_device()
-    result = _call(
-        device_proxy(device_path),
-        "ListEnrolledFingers",
-        GLib.Variant("(s)", (username,)),
-    )
-    fingers = list(result.unpack()[0])
-    _log(f"ListEnrolledFingers({username!r}) -> {fingers}")
-    return fingers
-
-
-def get_supported_fingers(device_path=None):
-    """SupportedFingers property; absent on fprintd 1.94 -> fall back."""
-    device_path = device_path or get_device()
-    bus = _system_bus()
-    proxy = Gio.DBusProxy.new_sync(
-        bus,
-        Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES,
-        None,
-        BUS_NAME,
-        device_path,
-        "org.freedesktop.DBus.Properties",
-        None,
-    )
     try:
         result = _call(
-            proxy,
-            "Get",
-            GLib.Variant("(ss)", (DEVICE_IFACE, "SupportedFingers")),
+            device_proxy(device_path),
+            "ListEnrolledFingers",
+            GLib.Variant("(s)", (username,)),
         )
     except FprintdError as e:
-        _log(f"SupportedFingers unavailable ({e}) - using DEFAULT_FINGERS")
-        return list(DEFAULT_FINGERS)
-    fingers = list(result.unpack()[1].unpack())
-    _log(f"SupportedFingers -> {fingers}")
+        if "NoEnrolledPrints" in str(e):  # an empty list, not a failure
+            return []
+        raise
+    fingers = list(result.unpack()[0])
+    _log(f"ListEnrolledFingers({username!r}) -> {fingers}")
     return fingers
 
 
@@ -246,15 +214,13 @@ def cancel(proxy, cancelled_event=None):
 
 
 def enroll(username, finger, device_path=None, status_cb=None,
-           proxy_out=None, on_claim=None, cancelled=None):
+           on_claim=None, cancelled=None):
     """Enroll a finger. Blocking.
 
     Claim -> EnrollStart(finger) -> wait for EnrollStatus(done=True)
     -> Release on the same proxy. status_cb(str) receives raw EnrollStatus
-    result strings (called on the GLib main thread). If proxy_out is a
-    list, the claimed device proxy is stored in proxy_out[0] right after
-    Claim; on_claim(proxy) is also invoked right after Claim (for wiring
-    a Cancel button). If `cancelled` (a threading.Event) is set, enroll
+    result strings (called on the GLib main thread). on_claim(proxy) is
+    invoked right after Claim (for wiring a Cancel button). If `cancelled` (a threading.Event) is set, enroll
     aborts promptly with a cancellation error - fprintd sends no final
     status after EnrollStop, so without this the wait would run out the
     full timeout. Returns the final status string. Raises FprintdError on
@@ -263,8 +229,6 @@ def enroll(username, finger, device_path=None, status_cb=None,
     _log(f"enroll({username!r}, {finger!r})")
     device_path = device_path or get_device()
     proxy = claim(username, device_path=device_path)
-    if proxy_out is not None:
-        proxy_out.append(proxy)
     if on_claim is not None:
         on_claim(proxy)
 

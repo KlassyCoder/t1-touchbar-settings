@@ -1,4 +1,4 @@
-project('t1-touchbar-settings', 'c', version: '0.1.2',
+project('t1-touchbar-settings', 'c', version: '0.1.5',
   meson_version: '>= 1.3')
 
 python = import('python').find_installation('python3')
@@ -16,9 +16,14 @@ install_data(
   install_dir: get_option('datadir') / 'polkit-1' / 'actions',
 )
 
+# Used by Adw.EntryRow but missing from Ubuntu's Yaru icon theme.
 install_data(
   'data/icons/hicolor/scalable/actions/adw-entry-edit-symbolic.svg',
   install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'actions',
+)
+install_data(
+  'data/icons/hicolor/scalable/apps/com.klass.t1touchbar.svg',
+  install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps',
 )
 
 install_data(
@@ -59,6 +64,7 @@ python.install_sources(
     't1touchbar/window.py',
     't1touchbar/detection.py',
     't1touchbar/fprintd.py',
+    't1touchbar/names.py',
     't1touchbar/prefs.py',
     't1touchbar/repair.py',
   ),

@@ -564,24 +564,6 @@ def cmd_touchbar():
         "exists": os.path.lexists(dri),
         "target": os.readlink(dri) if os.path.lexists(dri) else None,
     }
-    backlights = []
-    try:
-        for name in sorted(os.listdir("/sys/class/backlight")):
-            d = f"/sys/class/backlight/{name}"
-            backlights.append({
-                "name": name,
-                "brightness": _sysfs_int(os.path.join(d, "brightness")),
-                "max": _sysfs_int(os.path.join(d, "max_brightness")),
-            })
-    except OSError:
-        pass
-    out["backlights"] = backlights
-    out["kbd_backlight"] = {
-        "name": "spi::kbd_backlight",
-        "brightness": _sysfs_int("/sys/class/leds/spi::kbd_backlight/brightness"),
-        "max": _sysfs_int("/sys/class/leds/spi::kbd_backlight/max_brightness"),
-    }
-
     # usbmuxd shadow rule
     rule = "/etc/udev/rules.d/39-usbmuxd.rules"
     if not os.path.exists(rule):
@@ -605,15 +587,6 @@ def cmd_touchbar():
                            capture_output=True, text=True)
         out["tiny_dfr"]["active"] = r.stdout.strip()
 
-    # boot stall verdict: the bare "Expecting device dev-dri-touchbar" line
-    # appears in healthy boots too - only timeouts/cycles/failures count.
-    r = subprocess.run(
-        ["journalctl", "-b", "--no-pager", "-o", "short-monotonic",
-         "-g", "ordering cycle|dev-dri-touchbar.*(timed out|failed)|touchbar-t1.*(failed|timed out)"],
-        capture_output=True, text=True)
-    lines = [l for l in r.stdout.splitlines()
-             if l.strip() and not l.startswith("-- No entries")]
-    out["boot_stall"] = {"clean": not lines, "lines": lines[-5:]}
     return out
 
 
@@ -632,16 +605,6 @@ def cmd_tb_restart_hw():
     r = subprocess.run(["systemctl", "is-active", "t1-touchbar-hw.service"],
                        capture_output=True, text=True)
     return {"active": r.stdout.strip()}
-
-
-def cmd_tb_config2():
-    ib = find_ibridge()
-    if not ib:
-        die("iBridge (05ac:8600) not found on USB")
-    path = os.path.join(ib, "bConfigurationValue")
-    with open(path, "w") as f:
-        f.write("2")
-    return {"device": ib, "config": _sysfs_int(path)}
 
 
 def cmd_tb_udev_fix():
@@ -668,19 +631,6 @@ def cmd_tb_tinydfr_remove():
             removed.append(path)
     subprocess.run(["systemctl", "daemon-reload"], check=False)
     return {"removed": removed}
-
-
-def cmd_tb_brightness(level):
-    d = "/sys/class/backlight/acpi_video0"
-    if not os.path.isdir(d):
-        die("/sys/class/backlight/acpi_video0 not present")
-    mx = _sysfs_int(os.path.join(d, "max_brightness"))
-    level = int(level)
-    if not 0 <= level <= (mx or 100):
-        die(f"level {level} out of range 0..{mx}")
-    with open(os.path.join(d, "brightness"), "w") as f:
-        f.write(str(level))
-    return {"device": "acpi_video0", "brightness": level, "max": mx}
 
 
 def main():
@@ -720,16 +670,10 @@ def main():
             out = cmd_tb_setup()
         elif cmd == "tb-restart-hw":
             out = cmd_tb_restart_hw()
-        elif cmd == "tb-config2":
-            out = cmd_tb_config2()
         elif cmd == "tb-udev-fix":
             out = cmd_tb_udev_fix()
         elif cmd == "tb-tinydfr-remove":
             out = cmd_tb_tinydfr_remove()
-        elif cmd == "tb-brightness":
-            if not rest:
-                die("tb-brightness needs a level")
-            out = cmd_tb_brightness(rest[0])
         else:
             die(f"unknown command {cmd}")
     except subprocess.CalledProcessError as e:

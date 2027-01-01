@@ -10,7 +10,7 @@ def get_settings():
 
     Dev runs without `meson install` need
     GSETTINGS_SCHEMA_DIR pointed at data/; the app must still work without
-    it (Phase 1 keys are unused anyway).
+    it (fingerprint names are then not kept).
     """
     try:
         return Gio.Settings.new(SCHEMA_ID)
