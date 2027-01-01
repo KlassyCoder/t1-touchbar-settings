@@ -284,6 +284,18 @@ def enroll(username, finger, device_path=None, status_cb=None,
 
     proxy.connect("g-signal", _on_signal)
 
+    def _raise_cancelled():
+        raise FprintdError(
+            "EnrollStart", "enrollment cancelled by user (EnrollStop)")
+
+    if cancelled is not None and cancelled.is_set():
+        _log("enroll cancelled before EnrollStart")
+        try:
+            release(proxy)
+        except FprintdError as e:
+            _log(f"post-cancel Release failed (non-fatal): {e}")
+        _raise_cancelled()
+
     try:
         _call(proxy, "EnrollStart", GLib.Variant("(s)", (finger,)))
     except FprintdError:
@@ -297,13 +309,14 @@ def enroll(username, finger, device_path=None, status_cb=None,
     while not finished.is_set():
         if cancelled is not None and cancelled.is_set():
             _log("enroll cancelled by caller")
-            try:
-                release(proxy)
-            except FprintdError as e:
-                _log(f"post-cancel Release failed (non-fatal): {e}")
-            raise FprintdError(
-                "EnrollStart", "enrollment cancelled by user (EnrollStop)"
-            )
+            # The cancel may have arrived while EnrollStart was in progress,
+            # so make sure it is stopped; harmless if it already is.
+            for step in (cancel, release):
+                try:
+                    step(proxy)
+                except FprintdError as e:
+                    _log(f"post-cancel cleanup failed (non-fatal): {e}")
+            _raise_cancelled()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _log("Enroll timed out waiting for EnrollStatus(done)")

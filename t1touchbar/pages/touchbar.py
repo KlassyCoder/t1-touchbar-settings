@@ -81,6 +81,10 @@ class TouchBarPage(Adw.PreferencesPage):
         refresh_btn.connect("clicked", lambda _b: self.refresh())
         self.refresh_btn = refresh_btn
         self.boot_row.add_suffix(refresh_btn)
+        self.last_op_row = Adw.ActionRow()
+        self.last_op_row.set_title("Last operation")
+        self.last_op_row.set_subtitle("none yet")
+        self.service_group.add(self.last_op_row)
         self.add(self.service_group)
 
         # ---- device checks -------------------------------------------------
@@ -190,6 +194,7 @@ class TouchBarPage(Adw.PreferencesPage):
         # ---- legacy renderer -------------------------------------------------
         self.legacy_group = Adw.PreferencesGroup(title="Legacy renderer")
         self.add(self.legacy_group)
+        self.legacy_row = None
 
         self.refresh()
 
@@ -358,11 +363,8 @@ class TouchBarPage(Adw.PreferencesPage):
 
     def _render_tiny(self):
         tiny = self.tb.get("tiny_dfr", {})
-        child = self.legacy_group.get_first_child()
-        while child:
-            nxt = child.get_next_sibling()
-            self.legacy_group.remove(child)
-            child = nxt
+        if self.legacy_row is not None:
+            self.legacy_group.remove(self.legacy_row)
         if tiny.get("unit_exists") or tiny.get("binary_exists"):
             row = Adw.ActionRow()
             bits = []
@@ -388,6 +390,7 @@ class TouchBarPage(Adw.PreferencesPage):
                 "Already clean - no unit, no binary. touchbar-t1.service "
                 "is kept for t1-switch revert.")
             self.legacy_group.add(row)
+        self.legacy_row = row
 
     # ---- action callbacks -------------------------------------------------------
 
@@ -432,9 +435,7 @@ class TouchBarPage(Adw.PreferencesPage):
         self.refresh()
 
     def _set_last_op(self, text):
-        # Show action feedback in the boot-health row (the page has no
-        # dedicated last-op line; the Fingerprints page owns its own).
-        self.boot_row.set_subtitle(text)
+        self.last_op_row.set_subtitle(text)
 
     # ---- phase 1 integration ----------------------------------------------------
 

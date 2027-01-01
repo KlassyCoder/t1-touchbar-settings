@@ -1,23 +1,16 @@
-// t1-touchbar-settings: let the active local session user run the repair
-// helper as root without a password prompt.
+// t1-touchbar-settings: let the active local session user run the installed
+// repair helper as root without a password prompt.
 //
-// pkexec authenticates via org.freedesktop.policykit.exec with the
-// program path as a parameter - match on that, not (only) on the custom
-// action. The custom action is kept for direct CheckPermissions use.
+// com.klass.t1touchbar.policy ties this action to one root-owned file,
+// /usr/lib/t1-touchbar-settings/t1-repair. Do not match on the program name
+// under org.freedesktop.policykit.exec: any user can create a file with a
+// matching path, which would give every program passwordless root.
+// t1-repair-admin (wipe, overwrite, system files) is deliberately not listed
+// here, so it always asks for a password.
+// Helpers run from the source folder ask for a password.
 polkit.addRule(function(action, subject) {
-    if (!subject.active || !subject.local) {
-        return;
-    }
-    if (action.id == "org.freedesktop.policykit.exec") {
-        var prog = action.lookup("program") || "";
-        // Match the helper by name under any t1-touchbar* directory
-        // (repo dev runs use <repo>/t1-touchbar-settings/data/t1-repair,
-        // installs use <libdir>/t1-touchbar-settings/t1-repair).
-        if (/t1-touchbar[^/]*\/(.*\/)?t1-repair$/.test(prog)) {
-            return polkit.Result.YES;
-        }
-    }
-    if (action.id == "com.klass.t1touchbar.repair") {
+    if (subject.active && subject.local &&
+        action.id == "com.klass.t1touchbar.repair") {
         return polkit.Result.YES;
     }
 });

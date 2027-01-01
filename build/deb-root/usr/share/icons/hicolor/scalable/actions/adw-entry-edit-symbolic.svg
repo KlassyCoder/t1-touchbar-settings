@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-  <!-- adw-entry-edit-symbolic: pencil edit affordance. Shipped because
-       Yaru (Ubuntu's icon theme) does not provide it for libadwaita 1.9
-       Adw.EntryRow, which renders a broken-image placeholder otherwise. -->
-  <path fill="#000000" d="M12.4 1.2 A1.7 1.7 0 0 1 14.8 3.6 L13.9 4.5 L11.5 2.1 Z M10.8 2.8 L13.2 5.2 L5.4 13 L2.2 13.8 L3 10.6 Z"/>
-</svg>

@@ -7,23 +7,38 @@ nonzero on failure, stderr carries the raw error.
 Subcommands:
   status                      full state dump (catacombs, mirror, chip, fprintd)
   sync-mirror                 regenerate fprintd mirror from active generation
-  fix-active-meta <gen>       copy <gen>/identities.meta over the active one
-  restore-keybag <gen>        copy <gen>/master.raw+user.raw over active, restart
-  wipe                        move catacombs aside, fresh dir, restart broker
+  fix-active-meta <gen> --confirm   back up, then copy <gen>/identities.meta
+                              over the active one
+  restore-keybag <gen> --confirm    back up, then copy <gen>/master.raw+user.raw
+                              over active, restart
+  wipe                        move catacombs and the fprintd mirror aside,
+                              fresh dir, restart broker + fprintd
   t1list                      broker C_LIST: chip-side labeled identities
   diag on|off                 toggle T1BRIDGE_DIAGNOSTICS, restart broker
+
+Installed twice: t1-repair runs without a password through polkit and
+refuses the ADMIN_COMMANDS; t1-repair-admin always asks for a password.
 """
 
 import json
 import os
+import re
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 CATACOMBS = "/var/lib/t1bridge/touch-id/catacombs"
+BACKUPS = "/var/lib/t1bridge/touch-id/t1-repair-backups"
+GENERATION_RE = re.compile(r"pair-[0-9a-f-]+")
+FPRINT_STORE = "/var/lib/fprint"
+# The one path the polkit rule allows without a password.
+PASSWORDLESS_PATH = "/usr/lib/t1-touchbar-settings/t1-repair"
+ADMIN_COMMANDS = ("wipe", "fix-active-meta", "restore-keybag",
+                  "tb-udev-fix", "tb-tinydfr-remove")
 BROKER_SOCK = "/run/t1bridge/fingerprint.sock"
 DIAG_CONF = "/etc/t1bridge/diagnostics.conf"
 BROKER_UNIT = "t1-touchid-auth.service"
@@ -76,7 +91,7 @@ def parse_identities_meta(data):
 
 
 def mirror_dir_for(user):
-    return f"/var/lib/fprint/{user}/t1bridge/0"
+    return os.path.join(FPRINT_STORE, user, "t1bridge", "0")
 
 
 def fp3_valid(data):
@@ -113,12 +128,12 @@ def gen_state(gdir, active):
         try:
             size = os.path.getsize(p)
             st[key] = size
-            if key == "master_size":
-                data = read_bytes(p)
-                st["empty_keybag"] = size < 1024 or data[:4] == b"LTFC"
         except OSError:
             st[key] = None
-    st["orphaned"] = gdir != active and st.get("count", 0) > 0
+    # The fingerprint template lives in user.raw: about 9.8 KB when enrolled,
+    # about 120 bytes when empty. master.raw is always small (152 bytes).
+    st["no_template"] = st["user_size"] is None or st["user_size"] < 1024
+    st["orphaned"] = os.path.basename(gdir) != active and st.get("count", 0) > 0
     return st
 
 
@@ -287,37 +302,114 @@ def cmd_sync_mirror():
     for f in os.listdir(mdir):
         os.unlink(os.path.join(mdir, f))
     for finger, src in written:
-        shutil.move(src, os.path.join(mdir, str(finger)))
+        shutil.move(src, os.path.join(mdir, f"{finger:x}"))  # fprintd uses hex
     subprocess.run(["systemctl", "restart", FPRINTD_UNIT], check=False)
-    return {"synced": [str(f) for f, _ in written], "dir": mdir,
+    return {"synced": [FINGER_NAMES[f] for f, _ in written], "dir": mdir,
             "generation": active}
 
 
-def cmd_fix_active_meta(gen):
-    active = read_bytes(os.path.join(CATACOMBS, "active")).decode().strip()
-    src = os.path.join(CATACOMBS, gen, "identities.meta")
-    if not os.path.exists(src):
-        die(f"no identities.meta in {gen}")
-    dst = os.path.join(CATACOMBS, active, "identities.meta")
-    shutil.copy2(src, dst)
-    meta = parse_identities_meta(read_bytes(dst))
-    return {"copied_to": active, "count": meta["count"], "user": meta["user"]}
+def require_confirm(cmd, gen, flags):
+    """Overwriting the active generation can break Touch ID until the finger
+    is enrolled again, so it never happens without an explicit flag."""
+    if flags == ["--confirm"]:
+        return
+    if flags:
+        die(f"{cmd}: unexpected arguments {flags}")
+    die(f"{cmd} overwrites the ACTIVE fingerprint data with files from "
+        f"{gen}. Generations are matched sets; mixing them can stop Touch ID "
+        "working until you wipe and re-enroll. Nothing was changed. To "
+        f"back up and continue: t1-repair {cmd} {gen} --confirm")
 
 
-def cmd_restore_keybag(gen):
+def active_and_source(gen):
+    """Validated (active dir, source dir). Names only: no paths, no links."""
     active = read_bytes(os.path.join(CATACOMBS, "active")).decode().strip()
-    adir = os.path.join(CATACOMBS, active)
-    gdir = os.path.join(CATACOMBS, gen)
-    for name in ("master.raw", "user.raw"):
-        src = os.path.join(gdir, name)
-        if not os.path.exists(src):
+    for name in (active, gen):
+        path = os.path.join(CATACOMBS, name)
+        if (not GENERATION_RE.fullmatch(name) or os.path.islink(path)
+                or not os.path.isdir(path)):
+            die(f"not a catacomb generation: {name!r}")
+    if gen == active:
+        die(f"{gen} is already the active generation; nothing to copy")
+    adir, gdir = (os.path.join(CATACOMBS, n) for n in (active, gen))
+    meta = {}
+    for key, path in (("active", adir), ("source", gdir)):
+        meta[key] = parse_identities_meta(
+            read_bytes(os.path.join(path, "identities.meta")))
+    if meta["source"]["user"] != meta["active"]["user"]:
+        die(f"{gen} belongs to a different user; nothing was changed")
+    return active, adir, gdir
+
+
+def backup_catacombs(cmd):
+    """Copy the whole store (and keybag.state) beside it before a change.
+    The broker ignores other entries next to catacombs/."""
+    os.makedirs(BACKUPS, mode=0o700, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = tempfile.mkdtemp(prefix=f"{stamp}-{cmd}-", dir=BACKUPS)
+    shutil.copytree(CATACOMBS, os.path.join(dest, "catacombs"), symlinks=True)
+    keybag = os.path.join(os.path.dirname(CATACOMBS), "keybag.state")
+    if os.path.exists(keybag):
+        shutil.copy2(keybag, dest)
+    os.sync()
+    return dest
+
+
+def replace_files(gdir, adir, names):
+    """Replace each file atomically; put the old contents back on failure."""
+    new = {n: read_bytes(os.path.join(gdir, n)) for n in names}
+    old = {n: read_bytes(os.path.join(adir, n)) for n in names}
+
+    def put(name, data):
+        # temp file outside the generation: the broker rejects stray entries
+        fd, tmp = tempfile.mkstemp(dir=BACKUPS)  # mode 0600
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, os.path.join(adir, name))
+        except BaseException:
+            os.unlink(tmp)
+            raise
+
+    done = []
+    try:
+        for name in names:
+            put(name, new[name])
+            done.append(name)
+    except Exception:
+        for name in done:
+            put(name, old[name])
+        raise
+
+
+def cmd_fix_active_meta(gen, flags=()):
+    active, adir, gdir = active_and_source(gen)
+    meta = parse_identities_meta(
+        read_bytes(os.path.join(gdir, "identities.meta")))
+    if meta["count"] < 1:
+        die(f"{gen} has no identities; nothing was changed")
+    require_confirm("fix-active-meta", gen, list(flags))
+    backup = backup_catacombs("fix-active-meta")
+    replace_files(gdir, adir, ("identities.meta",))
+    return {"copied_to": active, "count": meta["count"], "user": meta["user"],
+            "backup": backup}
+
+
+def cmd_restore_keybag(gen, flags=()):
+    active, adir, gdir = active_and_source(gen)
+    names = ("master.raw", "user.raw")
+    for name in names:
+        if not os.path.exists(os.path.join(gdir, name)):
             die(f"no {name} in {gen}")
-        shutil.copy2(src, os.path.join(adir, name))
+    require_confirm("restore-keybag", gen, list(flags))
+    backup = backup_catacombs("restore-keybag")
+    replace_files(gdir, adir, names)
     subprocess.run(["systemctl", "restart", BROKER_UNIT], check=False)
     subprocess.run(["systemctl", "restart", FPRINTD_UNIT], check=False)
-    sizes = {n: os.path.getsize(os.path.join(adir, n))
-             for n in ("master.raw", "user.raw")}
-    return {"restored_into": active, "sizes": sizes}
+    sizes = {n: os.path.getsize(os.path.join(adir, n)) for n in names}
+    return {"restored_into": active, "sizes": sizes, "backup": backup}
 
 
 def cmd_wipe():
@@ -327,8 +419,21 @@ def cmd_wipe():
     broken = f"{CATACOMBS}.broken.{stamp}"
     shutil.move(CATACOMBS, broken)
     os.makedirs(CATACOMBS, mode=0o700)
+    # A leftover mirror lists fingers that no longer exist, and makes the
+    # next enrollment fail while fprintd tries to delete the old print.
+    mirrors = []
+    for user in sorted(os.listdir(FPRINT_STORE)
+                       if os.path.isdir(FPRINT_STORE) else []):
+        mdir = mirror_dir_for(user)
+        if os.path.isdir(mdir) and os.listdir(mdir):
+            dest = os.path.join(broken, "fprintd-mirror", user)
+            os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+            shutil.move(mdir, dest)
+            os.makedirs(mdir, mode=0o700)
+            mirrors.append(user)
     subprocess.run(["systemctl", "restart", BROKER_UNIT], check=False)
-    return {"moved_to": broken, "fresh": CATACOMBS}
+    subprocess.run(["systemctl", "restart", FPRINTD_UNIT], check=False)
+    return {"moved_to": broken, "fresh": CATACOMBS, "mirrors_moved": mirrors}
 
 
 def cmd_diag(mode):
@@ -583,6 +688,11 @@ def main():
     if not args:
         die("usage: t1-repair <status|sync-mirror|fix-active-meta|restore-keybag|wipe|t1list|diag> ...")
     cmd, rest = args[0], args[1:]
+    # pkexec sets PKEXEC_UID itself and clears the caller's environment, so
+    # neither half of this test can be faked by an unprivileged caller.
+    if (cmd in ADMIN_COMMANDS and "PKEXEC_UID" in os.environ
+            and os.path.realpath(__file__) == PASSWORDLESS_PATH):
+        die(f"{cmd} needs a password: use t1-repair-admin")
     try:
         if cmd == "status":
             out = cmd_status()
@@ -591,11 +701,11 @@ def main():
         elif cmd == "fix-active-meta":
             if not rest:
                 die("fix-active-meta needs a generation dir")
-            out = cmd_fix_active_meta(rest[0])
+            out = cmd_fix_active_meta(rest[0], rest[1:])
         elif cmd == "restore-keybag":
             if not rest:
                 die("restore-keybag needs a generation dir")
-            out = cmd_restore_keybag(rest[0])
+            out = cmd_restore_keybag(rest[0], rest[1:])
         elif cmd == "wipe":
             out = cmd_wipe()
         elif cmd == "t1list":

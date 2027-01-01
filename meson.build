@@ -1,4 +1,4 @@
-project('t1-touchbar-settings', 'c', version: '0.1.0',
+project('t1-touchbar-settings', 'c', version: '0.1.2',
   meson_version: '>= 1.3')
 
 python = import('python').find_installation('python3')
@@ -23,6 +23,13 @@ install_data(
 
 install_data(
   'data/t1-repair',
+  install_dir: get_option('libdir') / 't1-touchbar-settings',
+  install_mode: 'rwxr-xr-x',
+)
+# Same script at a second path, which polkit always protects with a password.
+install_data(
+  'data/t1-repair',
+  rename: 't1-repair-admin',
   install_dir: get_option('libdir') / 't1-touchbar-settings',
   install_mode: 'rwxr-xr-x',
 )

@@ -6,7 +6,7 @@
   <vendor>Klass</vendor>
   <vendor_url>https://github.com/KlassyCoder/t1-touchbar-settings</vendor_url>
   <action id="com.klass.t1touchbar.repair">
-    <description>Repair the T1 iBridge fingerprint stack (mirror sync, catacomb restore, keybag repair)</description>
+    <description>Repair the T1 iBridge fingerprint stack (status, mirror sync, service restarts)</description>
     <message>Repair T1 fingerprint stack</message>
     <defaults>
       <allow_any>no</allow_any>
@@ -14,5 +14,15 @@
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/t1-touchbar-settings/t1-repair</annotate>
+  </action>
+  <action id="com.klass.t1touchbar.repair-admin">
+    <description>Erase or overwrite Touch ID data, or change system files</description>
+    <message>Authentication is required to erase or overwrite Touch ID data or change system files</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/t1-touchbar-settings/t1-repair-admin</annotate>
   </action>
 </policyconfig>

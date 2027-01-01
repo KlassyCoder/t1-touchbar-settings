@@ -2,7 +2,8 @@
 
 All root work goes through the t1-repair helper via pkexec. The polkit
 rule (data/49-t1-touchbar-settings.rules) grants the active local session
-user com.klass.t1touchbar.repair without a password prompt.
+user com.klass.t1touchbar.repair without a password prompt. ADMIN_COMMANDS
+go through t1-repair-admin, which always asks for a password.
 
 No silent failures: every helper invocation surfaces exit code, stdout
 JSON, or raw stderr in the page banner / last-operation line.
@@ -21,6 +22,11 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk  # noqa: E402
 
 from t1touchbar import prefs
+
+
+# Keep in step with ADMIN_COMMANDS in data/t1-repair.
+ADMIN_COMMANDS = ("wipe", "fix-active-meta", "restore-keybag",
+                  "tb-udev-fix", "tb-tinydfr-remove")
 
 
 class RepairError(Exception):
@@ -75,6 +81,11 @@ def helper_path():
 def run_repair(*args, timeout=90):
     """Run the helper as root via pkexec. Returns parsed JSON stdout."""
     helper = helper_path()
+    if args[0] in ADMIN_COMMANDS:
+        timeout = 600  # includes the time spent at the password prompt
+        # A source checkout has one helper, which asks for a password anyway.
+        if os.access(helper + "-admin", os.X_OK):
+            helper += "-admin"
     proc = subprocess.run(
         ["pkexec", helper, *args],
         capture_output=True, text=True, timeout=timeout,
@@ -226,7 +237,6 @@ class RepairGroup(Adw.PreferencesGroup):
         self._maybe_auto_sync()
 
     def _diag_row_sync(self):
-        self.diag_row.set_active(False)
         conf_on = False
         try:
             with open("/etc/t1bridge/diagnostics.conf") as f:
@@ -235,11 +245,14 @@ class RepairGroup(Adw.PreferencesGroup):
             pass
         # The conf file is the source of truth (the broker reads it); the
         # GSettings key mirrors it. If they disagree, the conf wins.
+        # Showing the state must not count as the user flipping the switch:
+        # that would restart the broker.
+        self._diag_loading = True
         self.diag_row.set_active(conf_on)
+        self._diag_loading = False
         settings = prefs.get_settings()
         if settings is not None:
             settings.set_boolean("diagnostics-enabled", conf_on)
-        self._diag_loading = False
 
     def _maybe_auto_sync(self):
         """auto-sync-mirror GSettings key: on startup, if the fprintd mirror
@@ -288,21 +301,23 @@ class RepairGroup(Adw.PreferencesGroup):
         for f in mirror.get("files", []):
             if f.get("fp3_valid"):
                 try:
-                    mirror_fingers.add(int(f["name"]))
+                    mirror_fingers.add(int(f["name"], 16))
                 except ValueError:
                     pass
         chip_names = self._finger_names(chip.get("identities", []))
         mirror_names = ", ".join(
             f["name"] + ("" if f.get("fp3_valid") else " (INVALID)")
             for f in mirror.get("files", [])) or "(empty)"
-        empty_kb = all(g.get("empty_keybag") for g in s.get("generations", []))
+        no_template = any(
+            g.get("no_template") for g in s.get("generations", [])
+            if g["dir"].rsplit("/", 1)[-1] == s.get("active"))
 
         summary = (f"chip: {chip_names} | mirror: {mirror_names} | "
                    f"active: {s.get('active') or '(none)'}")
         if chip_fingers and chip_fingers != mirror_fingers:
             summary += " | SPLIT-BRAIN: chip and mirror disagree"
-        if empty_kb:
-            summary += " | keybag EMPTY (verify works via short-circuit only)"
+        if no_template:
+            summary += " | no fingerprint template saved - enroll a finger"
         self.state_row.set_subtitle(summary)
 
         # three-way detail
@@ -339,8 +354,8 @@ class RepairGroup(Adw.PreferencesGroup):
                     + self._finger_names(gen.get("identities", []))]
             if gen.get("meta_error"):
                 bits.append(f"META ERROR: {gen['meta_error']}")
-            if gen.get("empty_keybag"):
-                bits.append("empty keybag (LTFC stub)")
+            if gen.get("no_template"):
+                bits.append("no fingerprint template")
             if gdir == active:
                 bits.append("ACTIVE")
             elif gen.get("orphaned"):
@@ -359,18 +374,23 @@ class RepairGroup(Adw.PreferencesGroup):
     # ---- actions ----------------------------------------------------------
 
     def _on_refresh(self, _btn):
-        self._clear_error()
+        self.page._clear_error()
         self.refresh()
 
+    def _refuse_if_enrolling(self, cmd):
+        """These actions restart the Touch ID services."""
+        if not self.page._auth_in_flight:
+            return False
+        self.page._set_error(RepairError(
+            cmd, 1, "", "refused: an enrollment is running and this would "
+            "interrupt it"))
+        return True
+
     def _on_sync(self, _btn):
-        if self.page._auth_in_flight:
-            self.page._set_error(RepairError(
-                "sync-mirror", 1, "",
-                "refused: an enrollment/verification is in flight; "
-                "sync-mirror restarts fprintd and would kill it"))
+        if self._refuse_if_enrolling("sync-mirror"):
             return
-        self._clear_error()
-        _run_async(self, ("sync-mirror",), self._sync_done, "sync")
+        self.page._clear_error()
+        _run_async(self, ("sync-mirror",), self._sync_done, "sync-mirror")
 
     def _sync_done(self, result, err):
         if err:
@@ -383,17 +403,50 @@ class RepairGroup(Adw.PreferencesGroup):
         self.refresh()
         self.page._refresh_fingers()
 
+    def _confirm_overwrite(self, heading, what, gdir, on_confirm):
+        dialog = Adw.AlertDialog(
+            heading=heading,
+            body=(f"Overwrites {what} of the active fingerprint data with the "
+                  f"copy from {gdir}. Each generation is a matched set, so "
+                  "mixing them can stop Touch ID working until you wipe and "
+                  "re-enroll. If enrolling already fails, use Wipe & "
+                  "re-enroll instead. A backup is saved first in "
+                  "/var/lib/t1bridge/touch-id/t1-repair-backups."),
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("overwrite", "Back Up and Overwrite")
+        dialog.set_response_appearance(
+            "overwrite", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def _response(_dialog, response):
+            if (response == "overwrite"
+                    and not self._refuse_if_enrolling("overwrite")):
+                self.page._clear_error()
+                on_confirm()
+
+        dialog.connect("response", _response)
+        dialog.present(self.page.get_root())
+
     def _on_make_active(self, _btn, gdir):
-        self._clear_error()
-        _run_async(self, ("fix-active-meta", gdir),
-                   lambda r, e: self._gen_done(r, e, f"identities from {gdir} now active"),
-                   "status")
+        self._confirm_overwrite(
+            "Overwrite the active finger list?", "the finger list", gdir,
+            lambda: _run_async(
+                self, ("fix-active-meta", gdir, "--confirm"),
+                lambda r, e: self._gen_done(
+                    r, e, f"finger list copied from {gdir}"),
+                "status"))
 
     def _on_restore_keybag(self, _btn, gdir):
-        self._clear_error()
-        _run_async(self, ("restore-keybag", gdir),
-                   lambda r, e: self._gen_done(r, e, f"keybag restored from {gdir}"),
-                   "status")
+        self._confirm_overwrite(
+            "Overwrite the active fingerprint data?",
+            "the fingerprint templates", gdir,
+            lambda: _run_async(
+                self, ("restore-keybag", gdir, "--confirm"),
+                lambda r, e: self._gen_done(
+                    r, e, f"templates copied from {gdir}"),
+                "status"))
 
     def _gen_done(self, result, err, label):
         if err:
@@ -406,9 +459,10 @@ class RepairGroup(Adw.PreferencesGroup):
         dialog = Adw.AlertDialog(
             heading="Wipe Touch ID state?",
             body=("Moves /var/lib/t1bridge/touch-id/catacombs aside "
-                  "(catacombs.broken.<timestamp>), restarts the broker, and "
-                  "starts a fresh enrollment. All enrolled fingers stop "
-                  "working until re-enrolled. Use for LoadMaster 0x8002 "
+                  "(catacombs.broken.<timestamp>), clears the fprintd list, and "
+                  "restarts the services. All enrolled fingers stop "
+                  "working until you enroll them again. Asks for your "
+                  "password. Use for LoadMaster 0x8002 "
                   "states where verify short-circuits but master reload "
                   "fails."),
         )
@@ -419,9 +473,9 @@ class RepairGroup(Adw.PreferencesGroup):
         dialog.present(self.page.get_root())
 
     def _on_wipe_response(self, dialog, response):
-        if response != "wipe":
+        if response != "wipe" or self._refuse_if_enrolling("wipe"):
             return
-        self._clear_error()
+        self.page._clear_error()
         _run_async(self, ("wipe",), self._wipe_done, "wipe")
 
     def _wipe_done(self, result, err):
@@ -438,6 +492,9 @@ class RepairGroup(Adw.PreferencesGroup):
     def _on_diag(self, switch, _param):
         if getattr(self, "_diag_loading", False):
             return
+        if self._refuse_if_enrolling("diag"):
+            self._diag_row_sync()
+            return
         mode = "on" if switch.get_active() else "off"
         settings = prefs.get_settings()
         if settings is not None:
@@ -446,6 +503,7 @@ class RepairGroup(Adw.PreferencesGroup):
 
     def _diag_done(self, result, err):
         if err:
+            self._diag_row_sync()
             self.page._set_error(err)
             return
         self.page._set_last_op(f"Diagnostics {result['mode']}: {result['conf']}")

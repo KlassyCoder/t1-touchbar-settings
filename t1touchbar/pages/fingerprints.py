@@ -109,6 +109,8 @@ class EnrollDialog(Adw.Dialog):
 
         toolbar.set_content(content)
         self.set_child(toolbar)
+        # Escape or the close button must not leave an enrollment running.
+        self.connect("closed", self._on_closed)
 
     # ---- error surfacing -------------------------------------------------
 
@@ -228,6 +230,7 @@ class EnrollDialog(Adw.Dialog):
         return False
 
     def _finished_ok(self, finger, result):
+        self._enrolling = False
         self.page._auth_in_flight = False
         self.page._enroll_succeeded(finger, result)
         self.close()
@@ -239,6 +242,7 @@ class EnrollDialog(Adw.Dialog):
         self._proxy = None
         self.finger_entry.set_sensitive(True)
         self.enroll_button.set_sensitive(True)
+        self.cancel_button.set_sensitive(True)
         self.status_row.set_subtitle("failed")
         self._set_error(err, hint)
         return False
@@ -248,12 +252,22 @@ class EnrollDialog(Adw.Dialog):
             # Nothing running: Cancel just closes the dialog.
             self.close()
             return
-        proxy = self._proxy
-        if proxy is None:
-            self.status_row.set_subtitle("stopping...")
+        self._stop()
+
+    def _on_closed(self, _dialog):
+        if self._enrolling:
+            self._stop()
+
+    def _stop(self):
+        if self._cancelled.is_set():
             return
         self.cancel_button.set_sensitive(False)
         self.status_row.set_subtitle("stopping...")
+        proxy = self._proxy
+        if proxy is None:
+            # Sensor not claimed yet: enroll() checks this before it starts.
+            self._cancelled.set()
+            return
         thread = threading.Thread(
             target=self._cancel_worker, args=(proxy,), daemon=True
         )
@@ -361,11 +375,12 @@ class FingerprintsPage(Adw.PreferencesPage):
 
     # ---- data ------------------------------------------------------------
 
-    def _refresh_fingers(self):
-        thread = threading.Thread(target=self._list_worker, daemon=True)
+    def _refresh_fingers(self, keep_error=False):
+        thread = threading.Thread(target=self._list_worker,
+                                  args=(keep_error,), daemon=True)
         thread.start()
 
-    def _list_worker(self):
+    def _list_worker(self, keep_error):
         try:
             self.device_path = fprintd.get_device()
             fingers = fprintd.list_fingers(self.username, self.device_path)
@@ -376,14 +391,15 @@ class FingerprintsPage(Adw.PreferencesPage):
                         "'sudo t1bridge status' and t1-touchid-auth.")
             GLib.idle_add(self._show_list_error, e, hint)
             return
-        GLib.idle_add(self._show_fingers, fingers)
+        GLib.idle_add(self._show_fingers, fingers, keep_error)
 
     def _show_list_error(self, err, hint):
         self._set_error(err, hint)
         return False
 
-    def _show_fingers(self, fingers):
-        self._clear_error()
+    def _show_fingers(self, fingers, keep_error=False):
+        if not keep_error:
+            self._clear_error()
         self.enrolled = list(fingers)
         # Remove only the rows we added (iterating the group hits Adw
         # internal wrappers that are not direct children).
@@ -424,10 +440,8 @@ class FingerprintsPage(Adw.PreferencesPage):
     def _on_delete_clicked(self, _button, finger):
         dialog = Adw.AlertDialog(
             heading=f"Delete {finger_label(finger)}?",
-            body=("Removes the fingerprint from fprintd. The T1 chip "
-                  "identity survives - this only clears the fprintd mirror, "
-                  "so sudo fingerprint auth will fall through to password "
-                  "until the mirror is re-synced (Phase 3 action)."),
+            body=("Removes this finger from the T1 chip and from the list. "
+                  "To use it again you need to enroll it again."),
         )
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("delete", "Delete")
@@ -450,7 +464,11 @@ class FingerprintsPage(Adw.PreferencesPage):
             fprintd.delete_finger(finger, self.device_path, self.username)
         except fprintd.FprintdError as e:
             hint = None
-            if "noenrolledprints" in str(e).lower() or "no fingerprints" in str(e).lower():
+            if "printsnotdeletedfromdevice" in str(e).lower():
+                hint = ("The finger was removed from the list, but the T1 "
+                        "chip did not confirm deleting it. It may still be "
+                        "stored in the chip.")
+            elif "noenrolledprints" in str(e).lower() or "no fingerprints" in str(e).lower():
                 hint = "The list is stale - refreshing."
             GLib.idle_add(self._delete_finished_error, e, hint)
             return
@@ -459,16 +477,15 @@ class FingerprintsPage(Adw.PreferencesPage):
     def _delete_finished_ok(self, finger):
         self._clear_error()
         self._set_last_op(
-            f"Deleted {finger_label(finger)} from the fprintd mirror. The "
-            "T1 chip identity survives; sudo auth falls through to password "
-            "until the mirror is re-synced."
+            f"Deleted {finger_label(finger)} from the T1 chip and the list."
         )
         self._refresh_fingers()
         return False
 
     def _delete_finished_error(self, err, hint):
+        # keep_error: the list reload would otherwise clear this at once
+        self._refresh_fingers(keep_error=True)
         self._set_error(err, hint)
-        self._refresh_fingers()
         return False
 
     # ---- phase 1 integration ---------------------------------------------
