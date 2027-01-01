@@ -106,6 +106,13 @@ Exit criteria: `apt install ./t1-touchbar-settings_0.1.0_amd64.deb` on a
 fresh T1 machine yields a working app; all repair actions verified against
 the failure modes above.
 
+## Phase 6 - Battery charge limit (0.2.0)
+
+- Battery page with a slider for the maximum charge, 50 to 100%
+- The limit is stored in the Mac's power controller (SMC), so there is no startup
+  service
+- Plan, results and remaining checks: [PHASE6-PLAN.md](PHASE6-PLAN.md)
+
 ## Known constraints carried through all phases
 
 - fprintd is dbus-activated and exits ~30s idle; "Deactivated successfully"

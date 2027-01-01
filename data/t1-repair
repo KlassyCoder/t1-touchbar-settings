@@ -16,6 +16,8 @@ Subcommands:
   t1list                      broker C_LIST: chip-side labeled identities
   tb-brightness dim|full      set the Touch Bar backlight and remember it
   tb-brightness-apply         set it to the remembered level
+  battery                     battery charge limit, read from the SMC
+  battery-limit <50-100>      set the charge limit; 100 means no limit
   diag on|off                 toggle T1BRIDGE_DIAGNOSTICS, restart broker
 
 Installed twice: t1-repair runs without a password through polkit and
@@ -550,6 +552,62 @@ def cmd_tb_brightness_apply():
     return {"brightness": name}
 
 
+# ---- Battery charge limit ---------------------------------------------------
+
+# The Macs with a T1 chip. Only MacBookPro13,2 has been tested.
+CHARGE_LIMIT_MODELS = ("MacBookPro13,2", "MacBookPro13,3",
+                       "MacBookPro14,2", "MacBookPro14,3")
+PRODUCT_NAME = "/sys/class/dmi/id/product_name"
+# Other tools that set their own limit at every start.
+CHARGE_LIMIT_UNITS = ("mbp-charge-limit.service",
+                      "macbook-charge-limit.service")
+
+
+def charge_limit_supported():
+    try:
+        with open(PRODUCT_NAME) as f:
+            return f.read().strip() in CHARGE_LIMIT_MODELS
+    except OSError:
+        return False
+
+
+def smc_charge_limit(*args):
+    here = os.path.dirname(os.path.realpath(__file__))
+    for prog in (os.path.join(here, "smc-charge-limit"),
+                 os.path.join(here, os.pardir, "builddir",
+                              "smc-charge-limit")):
+        if os.access(prog, os.X_OK):
+            break
+    else:
+        die("smc-charge-limit is not installed")
+    r = subprocess.run([prog, *args], capture_output=True, text=True,
+                       timeout=30)
+    if r.returncode != 0:
+        die(r.stderr.strip() or f"smc-charge-limit exited {r.returncode}")
+    return int(r.stdout)
+
+
+def cmd_battery():
+    if not charge_limit_supported():
+        return {"supported": False, "limit": None, "other_service": None}
+    other = None
+    for unit in CHARGE_LIMIT_UNITS:
+        r = subprocess.run(["systemctl", "is-enabled", unit],
+                           capture_output=True, text=True)
+        if r.stdout.strip() == "enabled":
+            other = unit
+    return {"supported": True, "limit": smc_charge_limit("read"),
+            "other_service": other}
+
+
+def cmd_battery_limit(value):
+    if not (value.isascii() and value.isdigit() and 50 <= int(value) <= 100):
+        die("battery-limit expects a whole number from 50 to 100")
+    if not charge_limit_supported():
+        die("this Mac's charge limit is not supported")
+    return {"limit": smc_charge_limit("set", str(int(value)))}
+
+
 def cmd_touchbar():
     out = {}
 
@@ -718,6 +776,10 @@ def main():
             out = cmd_tb_brightness(rest[0] if rest else "")
         elif cmd == "tb-brightness-apply":
             out = cmd_tb_brightness_apply()
+        elif cmd == "battery":
+            out = cmd_battery()
+        elif cmd == "battery-limit":
+            out = cmd_battery_limit(rest[0] if rest else "")
         elif cmd == "tb-udev-fix":
             out = cmd_tb_udev_fix()
         elif cmd == "tb-tinydfr-remove":

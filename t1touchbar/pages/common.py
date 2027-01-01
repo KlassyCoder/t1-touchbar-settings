@@ -1,4 +1,4 @@
-"""Shared by both pages: messages, errors, and the "not installed" notice."""
+"""Shared by all pages: messages, errors, and the "not installed" notice."""
 
 import gi
 
@@ -15,6 +15,9 @@ EXPLANATIONS = (
      "confirm it. It may still be stored in the chip."),
     ("exited 126", "Cancelled. Nothing was changed."),
     ("exited 127", "Permission was refused. Nothing was changed."),
+    ("battery-limit", "The charge limit couldn't be changed. Try again."),
+    ("t1-repair battery",
+     "The charge limit couldn't be read. Select Check again at the top."),
     ("enroll-duplicate",
      "Touch ID already recognises this finger, so it can't be added again."),
     ("enroll-data-full",

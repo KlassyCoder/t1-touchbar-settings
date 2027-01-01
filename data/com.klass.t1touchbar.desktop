@@ -1,9 +1,9 @@
 [Desktop Entry]
 Name=T1 Touch Bar Settings
-Comment=Manage fingerprints and fix Touch Bar problems
+Comment=Fingerprints, Touch Bar and battery charge limit
 Exec=/usr/bin/python3 -m t1touchbar
 Icon=com.klass.t1touchbar
 Terminal=false
 Type=Application
 Categories=GTK;Settings;HardwareSettings;
-Keywords=t1;touchbar;touchid;fingerprint;ibridge;
+Keywords=t1;touchbar;touchid;fingerprint;ibridge;battery;charge;limit;

@@ -1,4 +1,4 @@
-project('t1-touchbar-settings', 'c', version: '0.1.6',
+project('t1-touchbar-settings', 'c', version: '0.2.0',
   meson_version: '>= 1.3')
 
 python = import('python').find_installation('python3')
@@ -65,6 +65,18 @@ executable(
   install: true,
 )
 
+# Reads and sets the battery charge limit in the SMC.
+executable(
+  'smc-charge-limit',
+  ['data/smc-charge-limit.c'],
+  install_dir: get_option('libdir') / 't1-touchbar-settings',
+  install: true,
+)
+install_data(
+  'packaging/copyright',
+  install_dir: get_option('datadir') / 'doc' / 't1-touchbar-settings',
+)
+
 python.install_sources(
   files(
     't1touchbar/__init__.py',
@@ -84,6 +96,7 @@ python.install_sources(
 python.install_sources(
   files(
     't1touchbar/pages/__init__.py',
+    't1touchbar/pages/battery.py',
     't1touchbar/pages/common.py',
     't1touchbar/pages/fingerprints.py',
     't1touchbar/pages/touchbar.py',

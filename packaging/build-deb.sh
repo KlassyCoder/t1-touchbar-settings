@@ -56,7 +56,7 @@ Description: Touch ID and Touch Bar settings for Apple T1 iBridge Macs
  GTK4 settings app for the T1Bridge stack on MacBookPro13,x/14,x/15,x:
  fingerprint list/enroll/delete via fprintd, polkit-gated repair actions
  (mirror sync, catacomb restore, keybag repair, wipe-and-re-enroll),
- Touch Bar service health and recovery actions.
+ Touch Bar service health and recovery actions, and a battery charge limit.
 Homepage: https://github.com/KlassyCoder/t1-touchbar-settings
 EOF
 

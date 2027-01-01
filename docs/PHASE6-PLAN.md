@@ -1,7 +1,10 @@
 # Phase 6 Plan - Battery charge limit
 
 Add a Battery page with a slider for the maximum battery charge. Target version:
-0.2.0. Nothing in this plan has been built yet.
+0.2.0.
+
+**Status, 2027-01-01:** built and installed on the MacBookPro13,2. Ticked items
+below have been checked; the rest are still open.
 
 ## What we know (MacBookPro13,2, 2026-12-31)
 
@@ -16,8 +19,9 @@ Add a Battery page with a slider for the maximum battery charge. Target version:
 - The limit does not drain a battery that is already above it.
 - sysfs `capacity` is a share of the design capacity here (it read 87 when the
   battery was at 89.8%). Use `charge_now / charge_full`.
-- Reported by others, not yet checked here: the limit survives restarts, applies
-  in macOS, and is cleared by an SMC reset.
+- The limit survives a full shutdown.
+- Reported by others, not yet checked here: the limit applies in macOS, and is
+  cleared by an SMC reset.
 
 Source to start from: `steps/7-battery/mbp-charge-limit.c` in
 macbookpro13-2-ubuntu, a modified copy of
@@ -45,7 +49,9 @@ macbookpro13-2-ubuntu, a modified copy of
 Needs the user and the real Mac. Set a limit, then read it back:
 
 - [ ] after a restart
-- [ ] after a full shutdown
+- [x] after a full shutdown (2027-01-01: about three minutes off, on the charger.
+      The limit was still 80, with nothing setting it at startup, so no startup
+      service was added.)
 - [ ] after a sleep of several minutes with the lid closed
 - [ ] also confirm that charging stops at the limit during sleep on the charger
 
@@ -151,22 +157,23 @@ Slider behaviour:
 
 Without hardware:
 
-- [ ] Helper, with the program mocked: accepts 50, 80 and 100; refuses 49, 101,
+- [x] Helper, with the program mocked: accepts 50, 80 and 100; refuses 49, 101,
       "80.5", "-1", "abc" and nothing; refuses an unsupported model without running
       the program; reports a failed write as an error.
-- [ ] `describe()` for every row of the table, including exactly at the limit.
-- [ ] `smc-charge-limit` refuses bad arguments before opening the ports.
+- [x] `describe()` for every row of the table, including exactly at the limit.
+- [x] `smc-charge-limit` refuses bad arguments before opening the ports.
 - [ ] Headless UI run with the helper stubbed: loading saves nothing, one drag
       saves once, a failure restores the old value, scrolling changes nothing.
       Look at screenshots of the normal, unsupported and error states.
-- [ ] The existing tests still pass.
+- [x] The existing tests still pass.
 
 On the Mac, with the user:
 
-- [ ] The slider opens at the value already set.
+- [x] The slider opens at the value already set.
 - [ ] Move it to 80. No password is asked for, and the value is still there after
       reopening the app.
-- [ ] Drain below 80, plug in, and check that charging stops near 80.
+- [x] Drain below 80, plug in, and check that charging stops near 80. (From 75% it
+      stopped at 79.7%, with a current of 0.)
 - [ ] Set it to 100 and check that charging resumes.
 - [ ] Touch Bar, Touch ID and the fans still behave normally, and
       `journalctl -k -g applesmc` shows no new errors.

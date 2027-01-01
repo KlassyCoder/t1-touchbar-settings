@@ -6,7 +6,7 @@
   <vendor>Klass</vendor>
   <vendor_url>https://github.com/KlassyCoder/t1-touchbar-settings</vendor_url>
   <action id="com.klass.t1touchbar.repair">
-    <description>Repair the T1 iBridge fingerprint stack (status, mirror sync, service restarts)</description>
+    <description>Repair the T1 iBridge fingerprint stack (status, mirror sync, service restarts, brightness, charge limit)</description>
     <message>Repair T1 fingerprint stack</message>
     <defaults>
       <allow_any>no</allow_any>

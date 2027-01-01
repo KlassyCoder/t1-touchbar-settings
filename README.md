@@ -18,7 +18,7 @@ Install T1Bridge first, for example with
 Then:
 
 ```sh
-sudo apt install ./t1-touchbar-settings_0.1.6_amd64.deb
+sudo apt install ./t1-touchbar-settings_0.2.0_amd64.deb
 ```
 
 Requires python3-gi, GTK4 + libadwaita GIRs, and fprintd (all standard
@@ -59,6 +59,21 @@ explained in plain words, with the raw output under "Technical details".
   `touchbar-t1-setup`.
 - Two fixes appear only when needed: the udev rule that stops usbmuxd from
   blanking the bar at startup, and removal of the old tiny-dfr program.
+
+### Battery
+
+- **Maximum charge** stops charging at 50 to 100%. 100 means no limit. It does
+  not drain a battery that is already above the limit.
+- The limit is stored in the Mac's power controller (SMC), not by this app.
+  **Removing the app does not remove the limit**, so set it to 100 first. An SMC
+  reset should put it back to 100. It was still set after a full shutdown on the
+  tested Mac.
+- Use either this slider or the service from step 7 of macbookpro13-2-ubuntu,
+  not both. That service sets its own value at every start.
+- Offered on MacBookPro13,2, 13,3, 14,2 and 14,3. Only the 13,2 has been tested.
+- The program that talks to the SMC is based on
+  [macbook-charge-limit](https://github.com/jtbrough/macbook-charge-limit) by
+  Jordan Brough (MIT).
 
 ## Command line
 
