@@ -2,6 +2,10 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: t1-touchbar-settings
 Source: https://github.com/KlassyCoder/t1-touchbar-settings
 
+Files: *
+Copyright: 2026-2027 Corey Klass
+License: Expat
+
 Files: data/smc-charge-limit.c
 Copyright: 2026 Jordan Brough
 License: Expat

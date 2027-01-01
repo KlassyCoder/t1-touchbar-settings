@@ -18,7 +18,7 @@ Install T1Bridge first, for example with
 Then:
 
 ```sh
-sudo apt install ./t1-touchbar-settings_0.2.0_amd64.deb
+sudo apt install ./t1-touchbar-settings_0.2.1_amd64.deb
 ```
 
 Requires python3-gi, GTK4 + libadwaita GIRs, and fprintd (all standard
@@ -104,3 +104,9 @@ gi).
 - T1Bridge stack: https://github.com/standardagents/t1bridge
 - Ubuntu packaging: https://github.com/nonderbe/t1bridge-ubuntu
 - Setup and troubleshooting: https://github.com/KlassyCoder/macbookpro13-2-ubuntu
+
+## License
+
+MIT; see [LICENSE](LICENSE). `data/smc-charge-limit.c` is based on
+macbook-charge-limit, copyright Jordan Brough, also MIT. Its notice is in the
+file.
