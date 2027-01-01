@@ -341,6 +341,243 @@ def cmd_diag(mode):
     return {"mode": mode, "conf": line.strip()}
 
 
+# ---- Touch Bar (Phase 4) ---------------------------------------------------
+
+TB_UNITS = (
+    "touchbar-t1.service",
+    "t1-touchbar-hw.service",
+    "t1bridge-import.service",
+    "t1-touchid-auth.service",
+    "fprintd.service",
+)
+
+UDEV_SHADOW_RULE = """# usbmuxd (Apple Mobile Device Muxer listening on /var/run/usbmuxd)
+# /etc shadow of /lib/udev/rules.d/39-usbmuxd.rules.
+# Local change (2026-12-26): exclude the T1 iBridge (05ac:8600). Its rule
+# below writes bConfigurationValue=0 on the device's add event, which races
+# t1_cfgsel/touchbar-t1's switch to config 2 and blanks the Touch Bar
+# (t1bridge#64). The iBridge is served by apple_t1_ncm + T1Bridge instead.
+
+# T1 iBridge: leave USB configuration alone, no usbmuxd ownership.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/8600/*", GOTO="usbmuxd_ibridge_end"
+
+# systemd should receive all events relating to device
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/12[9a][0-9a-f]/*|5ac/8600/*", TAG+="systemd"
+
+# Initialize iOS devices into "deactivated" USB configuration state and activate usbmuxd
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/12[9a][0-9a-f]/*|5ac/8600/*", ACTION=="add", ENV{USBMUX_SUPPORTED}="1", ATTR{bConfigurationValue}="0", OWNER="usbmux", ENV{SYSTEMD_WANTS}="usbmuxd.service"
+
+# Make sure properties don't get lost when bind action is called
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/12[9a][0-9a-f]/*|5ac/8600/*", ACTION=="bind", ENV{USBMUX_SUPPORTED}="1", OWNER="usbmux", ENV{SYSTEMD_WANTS}="usbmuxd.service"
+
+# Exit usbmuxd when the last device is removed
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/12[9a][0-9a-f]/*|5ac/8600/*", ACTION=="remove", RUN+="/usr/sbin/usbmuxd -x"
+
+LABEL="usbmuxd_ibridge_end"
+"""
+
+
+def find_ibridge():
+    """Locate the 05ac:8600 iBridge top-level USB device by vendor/product
+    (path varies per machine: 1-3 here, 5-6/7-6 elsewhere)."""
+    base = "/sys/bus/usb/devices"
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return None
+    for dev in sorted(entries):
+        if ":" in dev:  # interfaces, not devices
+            continue
+        d = os.path.join(base, dev)
+        try:
+            vid = open(os.path.join(d, "idVendor")).read().strip()
+            pid = open(os.path.join(d, "idProduct")).read().strip()
+        except OSError:
+            continue
+        if vid == "05ac" and pid == "8600":
+            return d
+    return None
+
+
+def _sysfs_int(path):
+    try:
+        return int(open(path).read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_touchbar():
+    out = {}
+
+    # services: state + socket-activation awareness
+    services = {}
+    for unit in TB_UNITS:
+        r = subprocess.run(
+            ["systemctl", "show", unit,
+             "-p", "ActiveState", "-p", "SubState", "-p", "TriggeredBy",
+             "-p", "UnitFileState", "--no-pager"],
+            capture_output=True, text=True)
+        props = {}
+        for line in r.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k] = v
+        services[unit] = {
+            "active": props.get("ActiveState", "unknown"),
+            "sub": props.get("SubState", ""),
+            "triggered_by": props.get("TriggeredBy", ""),
+            "socket_activated": bool(props.get("TriggeredBy")),
+            "unit_file": props.get("UnitFileState", ""),
+        }
+    out["services"] = services
+
+    # touchbar-t1 ordering-cycle fix check
+    unit_base = "touchbar-t1.service"
+    text = ""
+    found = None
+    for cand in (f"/etc/systemd/system/{unit_base}",
+                 f"/usr/lib/systemd/system/{unit_base}"):
+        if os.path.exists(cand):
+            text = read_bytes(cand).decode("utf-8", "replace")
+            found = cand
+            break
+    out["touchbar_t1_unit"] = {
+        "path": found,
+        "default_dependencies_no": "DefaultDependencies=no" in text,
+        "wantedby_sysinit": "WantedBy=sysinit.target" in text,
+        "ok": "DefaultDependencies=no" in text and "WantedBy=sysinit.target" in text,
+    }
+
+    # devices
+    ib = find_ibridge()
+    out["ibridge"] = {
+        "path": ib,
+        "config": _sysfs_int(os.path.join(ib, "bConfigurationValue")) if ib else None,
+    }
+    dri = "/dev/dri/touchbar"
+    out["dri_touchbar"] = {
+        "exists": os.path.lexists(dri),
+        "target": os.readlink(dri) if os.path.lexists(dri) else None,
+    }
+    backlights = []
+    try:
+        for name in sorted(os.listdir("/sys/class/backlight")):
+            d = f"/sys/class/backlight/{name}"
+            backlights.append({
+                "name": name,
+                "brightness": _sysfs_int(os.path.join(d, "brightness")),
+                "max": _sysfs_int(os.path.join(d, "max_brightness")),
+            })
+    except OSError:
+        pass
+    out["backlights"] = backlights
+    out["kbd_backlight"] = {
+        "name": "spi::kbd_backlight",
+        "brightness": _sysfs_int("/sys/class/leds/spi::kbd_backlight/brightness"),
+        "max": _sysfs_int("/sys/class/leds/spi::kbd_backlight/max_brightness"),
+    }
+
+    # usbmuxd shadow rule
+    rule = "/etc/udev/rules.d/39-usbmuxd.rules"
+    if not os.path.exists(rule):
+        out["udev_rule"] = {"status": "missing", "path": rule}
+    else:
+        content = read_bytes(rule).decode("utf-8", "replace")
+        if "usbmuxd_ibridge_end" in content:
+            out["udev_rule"] = {"status": "ok", "path": rule}
+        else:
+            out["udev_rule"] = {"status": "stale", "path": rule,
+                                "detail": "present but without the iBridge GOTO exclusion"}
+
+    # legacy tiny-dfr renderer
+    tiny = "/etc/systemd/system/tiny-dfr.service"
+    out["tiny_dfr"] = {
+        "unit_exists": os.path.exists(tiny),
+        "binary_exists": os.path.exists("/usr/local/bin/tiny-dfr"),
+    }
+    if out["tiny_dfr"]["unit_exists"]:
+        r = subprocess.run(["systemctl", "is-active", "tiny-dfr"],
+                           capture_output=True, text=True)
+        out["tiny_dfr"]["active"] = r.stdout.strip()
+
+    # boot stall verdict: the bare "Expecting device dev-dri-touchbar" line
+    # appears in healthy boots too - only timeouts/cycles/failures count.
+    r = subprocess.run(
+        ["journalctl", "-b", "--no-pager", "-o", "short-monotonic",
+         "-g", "ordering cycle|dev-dri-touchbar.*(timed out|failed)|touchbar-t1.*(failed|timed out)"],
+        capture_output=True, text=True)
+    lines = [l for l in r.stdout.splitlines()
+             if l.strip() and not l.startswith("-- No entries")]
+    out["boot_stall"] = {"clean": not lines, "lines": lines[-5:]}
+    return out
+
+
+def cmd_tb_setup():
+    script = "/usr/local/bin/touchbar-t1-setup"
+    if not os.path.exists(script):
+        die(f"{script} not found - is the T1Bridge stack installed?")
+    r = subprocess.run([script], capture_output=True, text=True, timeout=120)
+    return {"exit": r.returncode, "stdout": r.stdout[-4000:],
+            "stderr": r.stderr[-2000:]}
+
+
+def cmd_tb_restart_hw():
+    subprocess.run(["systemctl", "restart", "t1-touchbar-hw.service"],
+                   check=False)
+    r = subprocess.run(["systemctl", "is-active", "t1-touchbar-hw.service"],
+                       capture_output=True, text=True)
+    return {"active": r.stdout.strip()}
+
+
+def cmd_tb_config2():
+    ib = find_ibridge()
+    if not ib:
+        die("iBridge (05ac:8600) not found on USB")
+    path = os.path.join(ib, "bConfigurationValue")
+    with open(path, "w") as f:
+        f.write("2")
+    return {"device": ib, "config": _sysfs_int(path)}
+
+
+def cmd_tb_udev_fix():
+    rule = "/etc/udev/rules.d/39-usbmuxd.rules"
+    with open(rule, "w") as f:
+        f.write(UDEV_SHADOW_RULE)
+    subprocess.run(["udevadm", "control", "--reload"], check=False)
+    ib = find_ibridge()
+    if ib:
+        dev = os.path.basename(ib)
+        subprocess.run(["udevadm", "trigger", "--action=add",
+                        f"/sys/bus/usb/devices/{dev}"], check=False)
+    return {"written": rule, "ibridge": ib}
+
+
+def cmd_tb_tinydfr_remove():
+    removed = []
+    subprocess.run(["systemctl", "disable", "--now", "tiny-dfr.service"],
+                   check=False)
+    for path in ("/etc/systemd/system/tiny-dfr.service",
+                 "/usr/local/bin/tiny-dfr"):
+        if os.path.exists(path):
+            os.unlink(path)
+            removed.append(path)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    return {"removed": removed}
+
+
+def cmd_tb_brightness(level):
+    d = "/sys/class/backlight/acpi_video0"
+    if not os.path.isdir(d):
+        die("/sys/class/backlight/acpi_video0 not present")
+    mx = _sysfs_int(os.path.join(d, "max_brightness"))
+    level = int(level)
+    if not 0 <= level <= (mx or 100):
+        die(f"level {level} out of range 0..{mx}")
+    with open(os.path.join(d, "brightness"), "w") as f:
+        f.write(str(level))
+    return {"device": "acpi_video0", "brightness": level, "max": mx}
+
+
 def main():
     args = sys.argv[1:]
     if not args:
@@ -367,6 +604,22 @@ def main():
             if not rest:
                 die("diag needs on|off")
             out = cmd_diag(rest[0])
+        elif cmd == "touchbar":
+            out = cmd_touchbar()
+        elif cmd == "tb-setup":
+            out = cmd_tb_setup()
+        elif cmd == "tb-restart-hw":
+            out = cmd_tb_restart_hw()
+        elif cmd == "tb-config2":
+            out = cmd_tb_config2()
+        elif cmd == "tb-udev-fix":
+            out = cmd_tb_udev_fix()
+        elif cmd == "tb-tinydfr-remove":
+            out = cmd_tb_tinydfr_remove()
+        elif cmd == "tb-brightness":
+            if not rest:
+                die("tb-brightness needs a level")
+            out = cmd_tb_brightness(rest[0])
         else:
             die(f"unknown command {cmd}")
     except subprocess.CalledProcessError as e:
