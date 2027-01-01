@@ -190,6 +190,33 @@ class OverwriteTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(os.listdir(self.r.mirror_dir_for("me")), ["a"])
 
+    def test_touch_bar_brightness(self):
+        root = os.path.dirname(self.r.CATACOMBS)
+        self.r.TB_BACKLIGHT = os.path.join(root, "bl")
+        self.r.TB_SAVED = os.path.join(root, "state", "brightness")
+
+        def level(new=None):
+            if new is not None:
+                with open(self.r.TB_BACKLIGHT, "w") as h:
+                    h.write(new)
+            with open(self.r.TB_BACKLIGHT) as h:
+                return h.read()
+
+        level("2")
+        self.assertEqual(self.call("tb-brightness-apply")[0], 0)
+        self.assertEqual(level(), "2")  # nothing saved: left alone
+        for bad in ("off", "0", ""):
+            self.assertEqual(self.call("tb-brightness", bad)[0], 1)
+        self.assertFalse(os.path.exists(self.r.TB_SAVED))
+        self.assertEqual(self.call("tb-brightness", "dim")[0], 0)
+        self.assertEqual(level(), "1")
+        level("2")  # what startup does
+        self.assertEqual(self.call("tb-brightness-apply")[0], 0)
+        self.assertEqual(level(), "1")
+        os.unlink(self.r.TB_BACKLIGHT)  # no Touch Bar: not an error
+        self.assertEqual(self.call("tb-brightness-apply")[0], 0)
+        self.assertFalse(os.path.exists(self.r.TB_BACKLIGHT))
+
 
 if __name__ == "__main__":
     unittest.main()

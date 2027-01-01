@@ -66,6 +66,7 @@ set -e
 if [ -d /usr/share/glib-2.0/schemas ]; then
     glib-compile-schemas /usr/share/glib-2.0/schemas || true
 fi
+[ ! -d /run/systemd/system ] || systemctl daemon-reload || true
 # polkit rules in /etc/polkit-1/rules.d are picked up without a reload.
 exit 0
 EOF

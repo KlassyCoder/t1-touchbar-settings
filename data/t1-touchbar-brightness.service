@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply the saved Touch Bar brightness
+# touchbar-t1-setup always sets full brightness, so this must run after it.
+After=touchbar-t1.service
+ConditionPathExists=/var/lib/t1-touchbar-settings/brightness
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/t1-touchbar-settings/t1-repair tb-brightness-apply

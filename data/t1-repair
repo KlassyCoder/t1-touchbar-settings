@@ -14,6 +14,8 @@ Subcommands:
   wipe                        move catacombs and the fprintd mirror aside,
                               fresh dir, restart broker + fprintd
   t1list                      broker C_LIST: chip-side labeled identities
+  tb-brightness dim|full      set the Touch Bar backlight and remember it
+  tb-brightness-apply         set it to the remembered level
   diag on|off                 toggle T1BRIDGE_DIAGNOSTICS, restart broker
 
 Installed twice: t1-repair runs without a password through polkit and
@@ -511,8 +513,48 @@ def _sysfs_int(path):
         return None
 
 
+# The driver has three levels; 0 is off, which only looks like a fault.
+TB_LEVELS = {"dim": 1, "full": 2}
+TB_BACKLIGHT = "/sys/class/backlight/appletb_backlight/brightness"
+TB_SAVED = "/var/lib/t1-touchbar-settings/brightness"
+
+
+def set_tb_backlight(name):
+    with open(TB_BACKLIGHT, "w") as f:
+        f.write(str(TB_LEVELS[name]))
+
+
+def saved_tb_brightness():
+    try:
+        with open(TB_SAVED) as f:
+            name = f.read().strip()
+    except OSError:
+        return None
+    return name if name in TB_LEVELS else None
+
+
+def cmd_tb_brightness(name):
+    if name not in TB_LEVELS:
+        die("tb-brightness expects 'dim' or 'full'")
+    set_tb_backlight(name)
+    os.makedirs(os.path.dirname(TB_SAVED), exist_ok=True)
+    with open(TB_SAVED, "w") as f:
+        f.write(name + "\n")
+    return {"brightness": name}
+
+
+def cmd_tb_brightness_apply():
+    name = saved_tb_brightness()
+    if name and os.path.exists(TB_BACKLIGHT):
+        set_tb_backlight(name)
+    return {"brightness": name}
+
+
 def cmd_touchbar():
     out = {}
+
+    level = _sysfs_int(TB_BACKLIGHT)
+    out["brightness"] = {v: k for k, v in TB_LEVELS.items()}.get(level)
 
     # services: state + socket-activation awareness
     services = {}
@@ -595,6 +637,7 @@ def cmd_tb_setup():
     if not os.path.exists(script):
         die(f"{script} not found - is the T1Bridge stack installed?")
     r = subprocess.run([script], capture_output=True, text=True, timeout=120)
+    cmd_tb_brightness_apply()  # the script always sets full brightness
     return {"exit": r.returncode, "stdout": r.stdout[-4000:],
             "stderr": r.stderr[-2000:]}
 
@@ -604,6 +647,7 @@ def cmd_tb_restart_hw():
                    check=False)
     r = subprocess.run(["systemctl", "is-active", "t1-touchbar-hw.service"],
                        capture_output=True, text=True)
+    cmd_tb_brightness_apply()
     return {"active": r.stdout.strip()}
 
 
@@ -670,6 +714,10 @@ def main():
             out = cmd_tb_setup()
         elif cmd == "tb-restart-hw":
             out = cmd_tb_restart_hw()
+        elif cmd == "tb-brightness":
+            out = cmd_tb_brightness(rest[0] if rest else "")
+        elif cmd == "tb-brightness-apply":
+            out = cmd_tb_brightness_apply()
         elif cmd == "tb-udev-fix":
             out = cmd_tb_udev_fix()
         elif cmd == "tb-tinydfr-remove":

@@ -1,4 +1,4 @@
-project('t1-touchbar-settings', 'c', version: '0.1.5',
+project('t1-touchbar-settings', 'c', version: '0.1.6',
   meson_version: '>= 1.3')
 
 python = import('python').find_installation('python3')
@@ -42,6 +42,15 @@ install_data(
 install_data(
   'data/49-t1-touchbar-settings.rules',
   install_dir: get_option('sysconfdir') / 'polkit-1' / 'rules.d',
+)
+
+# Applies the saved Touch Bar brightness at startup.
+unit_dir = get_option('prefix') / 'lib' / 'systemd' / 'system'
+install_data('data/t1-touchbar-brightness.service', install_dir: unit_dir)
+install_symlink(
+  't1-touchbar-brightness.service',
+  pointing_to: '../t1-touchbar-brightness.service',
+  install_dir: unit_dir / 'multi-user.target.wants',
 )
 
 # fp3gen: builds FP3 mirror blobs (needs glib-2.0 dev at build time).

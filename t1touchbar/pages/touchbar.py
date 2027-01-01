@@ -29,6 +29,9 @@ def check(tb):
     return problems
 
 
+BRIGHTNESS = ("full", "dim")
+
+
 class TouchBarPage(Page):
     def __init__(self):
         super().__init__(title="Touch Bar",
@@ -40,6 +43,18 @@ class TouchBarPage(Page):
                                         subtitle="Checking…")
         status_group.add(self.status_row)
         self.add(status_group)
+
+        self._loading = False
+        self.brightness_row = Adw.ComboRow(
+            title="Brightness",
+            subtitle="Changes only the Touch Bar, and is kept after a "
+                     "restart.",
+            model=Gtk.StringList.new(["Full", "Dim"]),
+            sensitive=False)
+        self.brightness_row.connect("notify::selected", self._on_brightness)
+        brightness_group = Adw.PreferencesGroup(title="Display")
+        brightness_group.add(self.brightness_row)
+        self.add(brightness_group)
 
         self.fix_group = Adw.PreferencesGroup(title="Troubleshooting")
         self.restart_row = self._action(
@@ -88,13 +103,25 @@ class TouchBarPage(Page):
             return
         self.status_row.set_subtitle(
             "\n".join(check(tb)) or "No problems found.")
+        level = tb["brightness"]
+        self.brightness_row.set_sensitive(level is not None)
+        if level is not None:
+            # Showing the level must not count as the user choosing it.
+            self._loading = True
+            self.brightness_row.set_selected(BRIGHTNESS.index(level))
+            self._loading = False
         self.udev_row.set_visible(tb["udev_rule"]["status"] != "ok")
         self.tiny_row.set_visible(tb["tiny_dfr"]["unit_exists"]
                                   or tb["tiny_dfr"]["binary_exists"])
 
     # ---- actions ---------------------------------------------------------
 
-    def _run(self, command, on_done):
+    def _on_brightness(self, row, _param):
+        if not self._loading:
+            self._run("tb-brightness", lambda _result: None,
+                      BRIGHTNESS[row.get_selected()])
+
+    def _run(self, command, on_done, *args):
         self.clear_error()
         self._set_busy(True)
 
@@ -106,11 +133,12 @@ class TouchBarPage(Page):
                 on_done(result)
             self.refresh()
 
-        run_async((command,), done)
+        run_async((command, *args), done)
 
     def _set_busy(self, busy):
         for button in self._buttons:
             button.set_sensitive(not busy)
+        self.brightness_row.set_sensitive(not busy)
 
     def _restart_done(self, result):
         if result.get("active") == "active":

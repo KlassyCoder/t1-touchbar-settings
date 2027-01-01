@@ -18,7 +18,7 @@ Install T1Bridge first, for example with
 Then:
 
 ```sh
-sudo apt install ./t1-touchbar-settings_0.1.5_amd64.deb
+sudo apt install ./t1-touchbar-settings_0.1.6_amd64.deb
 ```
 
 Requires python3-gi, GTK4 + libadwaita GIRs, and fprintd (all standard
@@ -52,6 +52,9 @@ explained in plain words, with the raw output under "Technical details".
 
 ### Touch Bar
 
+- **Brightness** sets the Touch Bar backlight to full or dim. It is saved in
+  `/var/lib/t1-touchbar-settings/brightness` and applied at startup by
+  `t1-touchbar-brightness.service`.
 - **Restart** restarts `t1-touchbar-hw`. **Set up again** runs
   `touchbar-t1-setup`.
 - Two fixes appear only when needed: the udev rule that stops usbmuxd from
