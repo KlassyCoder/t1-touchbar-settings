@@ -20,6 +20,8 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gtk  # noqa: E402
 
+from t1touchbar import prefs
+
 
 class RepairError(Exception):
     """pkexec/helper failure: carries exit code + raw output."""
@@ -220,13 +222,59 @@ class RepairGroup(Adw.PreferencesGroup):
         self._render_generations()
         chip = status.get("chip") or {}
         self.raw_label.set_text(json.dumps(chip, indent=1))
+        self._diag_row_sync()
+        self._maybe_auto_sync()
+
+    def _diag_row_sync(self):
         self.diag_row.set_active(False)
+        conf_on = False
         try:
             with open("/etc/t1bridge/diagnostics.conf") as f:
-                self.diag_row.set_active("T1BRIDGE_DIAGNOSTICS=1" in f.read())
+                conf_on = "T1BRIDGE_DIAGNOSTICS=1" in f.read()
         except OSError:
             pass
+        # The conf file is the source of truth (the broker reads it); the
+        # GSettings key mirrors it. If they disagree, the conf wins.
+        self.diag_row.set_active(conf_on)
+        settings = prefs.get_settings()
+        if settings is not None:
+            settings.set_boolean("diagnostics-enabled", conf_on)
         self._diag_loading = False
+
+    def _maybe_auto_sync(self):
+        """auto-sync-mirror GSettings key: on startup, if the fprintd mirror
+        is missing/invalid while the chip has identities (the 'sudo silently
+        skips the fingerprint prompt' state), regenerate the mirror."""
+        if getattr(self, "_auto_sync_done", False):
+            return
+        self._auto_sync_done = True
+        settings = prefs.get_settings()
+        if settings is None or not settings.get_boolean("auto-sync-mirror"):
+            return
+        status = self.status or {}
+        chip = status.get("chip") or {}
+        mirror = status.get("mirror") or {}
+        chip_has = bool(chip.get("identities"))
+        mirror_ok = any(f.get("fp3_valid") for f in mirror.get("files", []))
+        if chip_has and not mirror_ok:
+            self.page._set_last_op(
+                "auto-sync-mirror: mirror missing/invalid while the chip "
+                "has identities - syncing..."
+            )
+            _run_async(self, ("sync-mirror",), self._auto_sync_done_cb,
+                       "sync-mirror")
+
+    def _auto_sync_done_cb(self, result, err):
+        if err:
+            self.page._set_error(err)
+            return
+        self.page._set_last_op(
+            f"auto-sync-mirror: synced fingers "
+            f"{', '.join(result.get('synced', []))} from "
+            f"{result.get('generation')}"
+        )
+        self.refresh()
+        self.page._refresh_fingers()
 
     def _finger_names(self, identities):
         return ", ".join(i["finger_name"] for i in identities) or "(none)"
@@ -391,6 +439,9 @@ class RepairGroup(Adw.PreferencesGroup):
         if getattr(self, "_diag_loading", False):
             return
         mode = "on" if switch.get_active() else "off"
+        settings = prefs.get_settings()
+        if settings is not None:
+            settings.set_boolean("diagnostics-enabled", switch.get_active())
         _run_async(self, ("diag", mode), self._diag_done, "diag")
 
     def _diag_done(self, result, err):

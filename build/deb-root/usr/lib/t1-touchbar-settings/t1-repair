@@ -1,0 +1,633 @@
+#!/usr/bin/python3
+"""t1-repair: root helper for t1-touchbar-settings repair actions.
+
+Invoked via pkexec. Every subcommand prints JSON on stdout; exit code
+nonzero on failure, stderr carries the raw error.
+
+Subcommands:
+  status                      full state dump (catacombs, mirror, chip, fprintd)
+  sync-mirror                 regenerate fprintd mirror from active generation
+  fix-active-meta <gen>       copy <gen>/identities.meta over the active one
+  restore-keybag <gen>        copy <gen>/master.raw+user.raw over active, restart
+  wipe                        move catacombs aside, fresh dir, restart broker
+  t1list                      broker C_LIST: chip-side labeled identities
+  diag on|off                 toggle T1BRIDGE_DIAGNOSTICS, restart broker
+"""
+
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+CATACOMBS = "/var/lib/t1bridge/touch-id/catacombs"
+BROKER_SOCK = "/run/t1bridge/fingerprint.sock"
+DIAG_CONF = "/etc/t1bridge/diagnostics.conf"
+BROKER_UNIT = "t1-touchid-auth.service"
+FPRINTD_UNIT = "fprintd.service"
+
+FINGER_NAMES = {
+    1: "left-thumb", 2: "left-index-finger", 3: "left-middle-finger",
+    4: "left-ring-finger", 5: "left-pinky-finger",
+    6: "right-thumb", 7: "right-index-finger", 8: "right-middle-finger",
+    9: "right-ring-finger", 10: "right-pinky-finger",
+}
+
+
+def die(msg, code=1):
+    print(json.dumps({"error": msg}))
+    sys.exit(code)
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def parse_identities_meta(data):
+    """T1IM layout: magic(4) ver(1) count(1) reserved(2) ulen(1)
+    username(ulen), then per identity: 16-byte id + 1-byte finger."""
+    if len(data) < 9:
+        raise ValueError(f"identities.meta too short ({len(data)} bytes)")
+    if data[:4] != b"T1IM":
+        raise ValueError(f"bad magic {data[:4]!r}, expected T1IM")
+    ver = data[4]
+    count = data[5]
+    ulen = data[8]
+    user = data[9:9 + ulen].decode("utf-8", "replace")
+    off = 9 + ulen
+    identities = []
+    for i in range(count):
+        if off + 17 > len(data):
+            raise ValueError(
+                f"identity {i} truncated at offset {off} "
+                f"(file {len(data)} bytes, count says {count})"
+            )
+        ident = data[off:off + 16].hex()
+        finger = data[off + 16]
+        identities.append({"id": ident, "finger": finger,
+                           "finger_name": FINGER_NAMES.get(finger, str(finger))})
+        off += 17
+    return {"ver": ver, "count": count, "user": user,
+            "identities": identities}
+
+
+def mirror_dir_for(user):
+    return f"/var/lib/fprint/{user}/t1bridge/0"
+
+
+def fp3_valid(data):
+    """Mirror files must be FP3 GVariant blobs with type 1 (FPI_PRINT_RAW).
+    A 0 type or unparseable blob crash-loops fprintd at startup.
+    Layout: 3-byte 'FP3' magic, then the serialized GVariant tuple."""
+    if not data.startswith(b"FP3"):
+        return False, "missing FP3 magic"
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import GLib
+        vt = GLib.VariantType("(issbymsmsia{sv}v)")
+        v = GLib.Variant.new_from_bytes(vt, GLib.Bytes.new(data[3:]), False)
+        tup = v.unpack()
+        if not isinstance(tup, tuple) or not tup:
+            return False, "parsed but not a tuple"
+        if tup[0] != 1:
+            return False, f"print type {tup[0]} (expect 1 FPI_PRINT_RAW)"
+        return True, ""
+    except Exception as e:
+        return False, f"GVariant parse error: {e}"
+
+
+def gen_state(gdir, active):
+    st = {"dir": gdir}
+    try:
+        meta = parse_identities_meta(read_bytes(os.path.join(gdir, "identities.meta")))
+        st.update(meta)
+    except (OSError, ValueError) as e:
+        st["meta_error"] = str(e)
+    for name, key in (("master.raw", "master_size"), ("user.raw", "user_size")):
+        p = os.path.join(gdir, name)
+        try:
+            size = os.path.getsize(p)
+            st[key] = size
+            if key == "master_size":
+                data = read_bytes(p)
+                st["empty_keybag"] = size < 1024 or data[:4] == b"LTFC"
+        except OSError:
+            st[key] = None
+    st["orphaned"] = gdir != active and st.get("count", 0) > 0
+    return st
+
+
+def cmd_status():
+    out = {}
+    out["catacombs_root"] = os.path.isdir(CATACOMBS)
+    active = None
+    if out["catacombs_root"]:
+        try:
+            active = read_bytes(os.path.join(CATACOMBS, "active")).decode().strip()
+        except OSError:
+            pass
+    out["active"] = active
+    gens = []
+    if out["catacombs_root"]:
+        for name in sorted(os.listdir(CATACOMBS)):
+            gdir = os.path.join(CATACOMBS, name)
+            if os.path.isdir(gdir) and name.startswith("pair-"):
+                gens.append(gen_state(gdir, active))
+    out["generations"] = gens
+
+    # mirror (find the user from the active generation or fprintd storage)
+    user = None
+    for g in gens:
+        if g.get("user"):
+            user = g["user"]
+            break
+    if not user:
+        try:
+            user = os.listdir("/var/lib/fprint")[0]
+        except (OSError, IndexError):
+            user = None
+    out["mirror_user"] = user
+    mirror = {"dir": None, "exists": False, "files": []}
+    if user:
+        mdir = mirror_dir_for(user)
+        mirror["dir"] = mdir
+        if os.path.isdir(mdir):
+            mirror["exists"] = True
+            for name in sorted(os.listdir(mdir)):
+                p = os.path.join(mdir, name)
+                try:
+                    data = read_bytes(p)
+                    ok, err = fp3_valid(data)
+                    mirror["files"].append({"name": name, "size": len(data),
+                                            "fp3_valid": ok, "fp3_error": err})
+                except OSError as e:
+                    mirror["files"].append({"name": name, "error": str(e)})
+    out["mirror"] = mirror
+
+    # chip side
+    out["chip"] = t1list_query()
+
+    # services
+    out["services"] = {}
+    for unit in (BROKER_UNIT, FPRINTD_UNIT):
+        r = subprocess.run(["systemctl", "is-active", unit],
+                           capture_output=True, text=True)
+        out["services"][unit] = r.stdout.strip()
+    return out
+
+
+def t1list_query():
+    """Broker C_OPEN (silent) + C_LIST; response 0x83: count, ulen+user,
+    then per identity 16B id + finger byte."""
+    if not os.path.exists(BROKER_SOCK):
+        return {"error": f"{BROKER_SOCK} not present (broker not running?)"}
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s.settimeout(8)
+        s.connect(BROKER_SOCK)
+
+        def send_cmd(typ):
+            pkt = bytearray(12)
+            pkt[0:4] = b"T1FP"
+            pkt[4] = 1
+            pkt[5] = typ
+            s.sendall(bytes(pkt))
+
+        send_cmd(0x02)  # C_OPEN, broker may not answer
+        send_cmd(0x03)  # C_LIST
+        identities = []
+        user = None
+        for _ in range(4):
+            try:
+                data = s.recv(1024)
+            except socket.timeout:
+                break
+            if len(data) <= 12:
+                continue
+            typ = data[5]
+            pl = data[12:]
+            if typ == 0x83 and pl:
+                c = 0
+                count = pl[c]; c += 1
+                if count:
+                    ulen = pl[c]; c += 1
+                    user = pl[c:c + ulen].decode("utf-8", "replace"); c += ulen
+                for _i in range(count):
+                    if c + 17 > len(pl):
+                        break
+                    identities.append({
+                        "id": pl[c:c + 16].hex(),
+                        "finger": pl[c + 16],
+                        "finger_name": FINGER_NAMES.get(pl[c + 16], str(pl[c + 16])),
+                    })
+                    c += 17
+        s.close()
+        return {"user": user, "identities": identities}
+    except OSError as e:
+        return {"error": str(e)}
+
+
+def find_fp3gen():
+    here = os.path.dirname(os.path.abspath(__file__))
+    import glob
+    candidates = [
+        os.path.join(here, "fp3gen"),                      # repo data/ dir
+        os.path.join(here, os.pardir, "builddir", "fp3gen"),  # repo dev build
+        "/usr/lib/t1-touchbar-settings/fp3gen",
+        "/usr/local/lib/t1-touchbar-settings/fp3gen",
+        os.path.expanduser("~/.local/lib/t1-touchbar-settings/fp3gen"),
+    ]
+    # multiarch installs: <prefix>/lib/x86_64-linux-gnu/t1-touchbar-settings
+    for base in ("/usr/local/lib", "/usr/lib", os.path.expanduser("~/.local/lib")):
+        candidates.extend(glob.glob(os.path.join(base, "*/t1-touchbar-settings/fp3gen")))
+    for cand in candidates:
+        if os.access(cand, os.X_OK):
+            return cand
+    die("fp3gen binary not found (build failure?) - mirror untouched. "
+        "Searched: " + ", ".join(candidates))
+
+
+def cmd_sync_mirror():
+    status = cmd_status()
+    if status.get("error"):
+        die(status["error"])
+    active = status.get("active")
+    if not active:
+        die("no active generation")
+    meta_path = os.path.join(CATACOMBS, active, "identities.meta")
+    if not os.path.exists(meta_path):
+        die(f"no identities.meta in active generation {active}")
+    meta = parse_identities_meta(read_bytes(meta_path))
+    if meta["count"] < 1:
+        die(f"active generation has {meta['count']} identities")
+    user = meta["user"]
+    mdir = mirror_dir_for(user)
+    fp3gen = find_fp3gen()
+    os.makedirs(mdir, exist_ok=True)
+    # build before deleting the old mirror: a missing mirror makes sudo
+    # skip the fingerprint prompt entirely
+    tmp_out = f"/tmp/t1mirror.{os.getpid()}"
+    written = []
+    for ident in meta["identities"]:
+        finger = ident["finger"]
+        if not 1 <= finger <= 10:
+            die(f"identity {ident['id']} has no finger label ({finger})")
+        out_path = f"{tmp_out}.{finger}"
+        r = subprocess.run([fp3gen, out_path, ident["id"], str(finger), user],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"fp3gen failed for finger {finger}: {r.stderr.strip()}")
+        written.append((finger, out_path))
+    # clear old mirror, move new files in
+    for f in os.listdir(mdir):
+        os.unlink(os.path.join(mdir, f))
+    for finger, src in written:
+        shutil.move(src, os.path.join(mdir, str(finger)))
+    subprocess.run(["systemctl", "restart", FPRINTD_UNIT], check=False)
+    return {"synced": [str(f) for f, _ in written], "dir": mdir,
+            "generation": active}
+
+
+def cmd_fix_active_meta(gen):
+    active = read_bytes(os.path.join(CATACOMBS, "active")).decode().strip()
+    src = os.path.join(CATACOMBS, gen, "identities.meta")
+    if not os.path.exists(src):
+        die(f"no identities.meta in {gen}")
+    dst = os.path.join(CATACOMBS, active, "identities.meta")
+    shutil.copy2(src, dst)
+    meta = parse_identities_meta(read_bytes(dst))
+    return {"copied_to": active, "count": meta["count"], "user": meta["user"]}
+
+
+def cmd_restore_keybag(gen):
+    active = read_bytes(os.path.join(CATACOMBS, "active")).decode().strip()
+    adir = os.path.join(CATACOMBS, active)
+    gdir = os.path.join(CATACOMBS, gen)
+    for name in ("master.raw", "user.raw"):
+        src = os.path.join(gdir, name)
+        if not os.path.exists(src):
+            die(f"no {name} in {gen}")
+        shutil.copy2(src, os.path.join(adir, name))
+    subprocess.run(["systemctl", "restart", BROKER_UNIT], check=False)
+    subprocess.run(["systemctl", "restart", FPRINTD_UNIT], check=False)
+    sizes = {n: os.path.getsize(os.path.join(adir, n))
+             for n in ("master.raw", "user.raw")}
+    return {"restored_into": active, "sizes": sizes}
+
+
+def cmd_wipe():
+    if not os.path.isdir(CATACOMBS):
+        die(f"{CATACOMBS} does not exist")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    broken = f"{CATACOMBS}.broken.{stamp}"
+    shutil.move(CATACOMBS, broken)
+    os.makedirs(CATACOMBS, mode=0o700)
+    subprocess.run(["systemctl", "restart", BROKER_UNIT], check=False)
+    return {"moved_to": broken, "fresh": CATACOMBS}
+
+
+def cmd_diag(mode):
+    if mode not in ("on", "off"):
+        die("diag expects 'on' or 'off'")
+    line = "T1BRIDGE_DIAGNOSTICS=1\n" if mode == "on" else "# T1BRIDGE_DIAGNOSTICS=0\n"
+    with open(DIAG_CONF, "w") as f:
+        f.write(line)
+    subprocess.run(["systemctl", "restart", BROKER_UNIT], check=False)
+    return {"mode": mode, "conf": line.strip()}
+
+
+# ---- Touch Bar (Phase 4) ---------------------------------------------------
+
+TB_UNITS = (
+    "touchbar-t1.service",
+    "t1-touchbar-hw.service",
+    "t1bridge-import.service",
+    "t1-touchid-auth.service",
+    "fprintd.service",
+)
+
+UDEV_SHADOW_RULE = """# usbmuxd (Apple Mobile Device Muxer listening on /var/run/usbmuxd)
+# /etc shadow of /lib/udev/rules.d/39-usbmuxd.rules.
+# Local change (2026-12-26): exclude the T1 iBridge (05ac:8600). Its rule
+# below writes bConfigurationValue=0 on the device's add event, which races
+# t1_cfgsel/touchbar-t1's switch to config 2 and blanks the Touch Bar
+# (t1bridge#64). The iBridge is served by apple_t1_ncm + T1Bridge instead.
+
+# T1 iBridge: leave USB configuration alone, no usbmuxd ownership.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/8600/*", GOTO="usbmuxd_ibridge_end"
+
+# systemd should receive all events relating to device
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/12[9a][0-9a-f]/*|5ac/8600/*", TAG+="systemd"
+
+# Initialize iOS devices into "deactivated" USB configuration state and activate usbmuxd
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/12[9a][0-9a-f]/*|5ac/8600/*", ACTION=="add", ENV{USBMUX_SUPPORTED}="1", ATTR{bConfigurationValue}="0", OWNER="usbmux", ENV{SYSTEMD_WANTS}="usbmuxd.service"
+
+# Make sure properties don't get lost when bind action is called
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/12[9a][0-9a-f]/*|5ac/8600/*", ACTION=="bind", ENV{USBMUX_SUPPORTED}="1", OWNER="usbmux", ENV{SYSTEMD_WANTS}="usbmuxd.service"
+
+# Exit usbmuxd when the last device is removed
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{PRODUCT}=="5ac/12[9a][0-9a-f]/*|5ac/8600/*", ACTION=="remove", RUN+="/usr/sbin/usbmuxd -x"
+
+LABEL="usbmuxd_ibridge_end"
+"""
+
+
+def find_ibridge():
+    """Locate the 05ac:8600 iBridge top-level USB device by vendor/product
+    (path varies per machine: 1-3 here, 5-6/7-6 elsewhere)."""
+    base = "/sys/bus/usb/devices"
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return None
+    for dev in sorted(entries):
+        if ":" in dev:  # interfaces, not devices
+            continue
+        d = os.path.join(base, dev)
+        try:
+            vid = open(os.path.join(d, "idVendor")).read().strip()
+            pid = open(os.path.join(d, "idProduct")).read().strip()
+        except OSError:
+            continue
+        if vid == "05ac" and pid == "8600":
+            return d
+    return None
+
+
+def _sysfs_int(path):
+    try:
+        return int(open(path).read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cmd_touchbar():
+    out = {}
+
+    # services: state + socket-activation awareness
+    services = {}
+    for unit in TB_UNITS:
+        r = subprocess.run(
+            ["systemctl", "show", unit,
+             "-p", "ActiveState", "-p", "SubState", "-p", "TriggeredBy",
+             "-p", "UnitFileState", "--no-pager"],
+            capture_output=True, text=True)
+        props = {}
+        for line in r.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k] = v
+        services[unit] = {
+            "active": props.get("ActiveState", "unknown"),
+            "sub": props.get("SubState", ""),
+            "triggered_by": props.get("TriggeredBy", ""),
+            "socket_activated": bool(props.get("TriggeredBy")),
+            "unit_file": props.get("UnitFileState", ""),
+        }
+    out["services"] = services
+
+    # touchbar-t1 ordering-cycle fix check
+    unit_base = "touchbar-t1.service"
+    text = ""
+    found = None
+    for cand in (f"/etc/systemd/system/{unit_base}",
+                 f"/usr/lib/systemd/system/{unit_base}"):
+        if os.path.exists(cand):
+            text = read_bytes(cand).decode("utf-8", "replace")
+            found = cand
+            break
+    out["touchbar_t1_unit"] = {
+        "path": found,
+        "default_dependencies_no": "DefaultDependencies=no" in text,
+        "wantedby_sysinit": "WantedBy=sysinit.target" in text,
+        "ok": "DefaultDependencies=no" in text and "WantedBy=sysinit.target" in text,
+    }
+
+    # devices
+    ib = find_ibridge()
+    out["ibridge"] = {
+        "path": ib,
+        "config": _sysfs_int(os.path.join(ib, "bConfigurationValue")) if ib else None,
+    }
+    dri = "/dev/dri/touchbar"
+    out["dri_touchbar"] = {
+        "exists": os.path.lexists(dri),
+        "target": os.readlink(dri) if os.path.lexists(dri) else None,
+    }
+    backlights = []
+    try:
+        for name in sorted(os.listdir("/sys/class/backlight")):
+            d = f"/sys/class/backlight/{name}"
+            backlights.append({
+                "name": name,
+                "brightness": _sysfs_int(os.path.join(d, "brightness")),
+                "max": _sysfs_int(os.path.join(d, "max_brightness")),
+            })
+    except OSError:
+        pass
+    out["backlights"] = backlights
+    out["kbd_backlight"] = {
+        "name": "spi::kbd_backlight",
+        "brightness": _sysfs_int("/sys/class/leds/spi::kbd_backlight/brightness"),
+        "max": _sysfs_int("/sys/class/leds/spi::kbd_backlight/max_brightness"),
+    }
+
+    # usbmuxd shadow rule
+    rule = "/etc/udev/rules.d/39-usbmuxd.rules"
+    if not os.path.exists(rule):
+        out["udev_rule"] = {"status": "missing", "path": rule}
+    else:
+        content = read_bytes(rule).decode("utf-8", "replace")
+        if "usbmuxd_ibridge_end" in content:
+            out["udev_rule"] = {"status": "ok", "path": rule}
+        else:
+            out["udev_rule"] = {"status": "stale", "path": rule,
+                                "detail": "present but without the iBridge GOTO exclusion"}
+
+    # legacy tiny-dfr renderer
+    tiny = "/etc/systemd/system/tiny-dfr.service"
+    out["tiny_dfr"] = {
+        "unit_exists": os.path.exists(tiny),
+        "binary_exists": os.path.exists("/usr/local/bin/tiny-dfr"),
+    }
+    if out["tiny_dfr"]["unit_exists"]:
+        r = subprocess.run(["systemctl", "is-active", "tiny-dfr"],
+                           capture_output=True, text=True)
+        out["tiny_dfr"]["active"] = r.stdout.strip()
+
+    # boot stall verdict: the bare "Expecting device dev-dri-touchbar" line
+    # appears in healthy boots too - only timeouts/cycles/failures count.
+    r = subprocess.run(
+        ["journalctl", "-b", "--no-pager", "-o", "short-monotonic",
+         "-g", "ordering cycle|dev-dri-touchbar.*(timed out|failed)|touchbar-t1.*(failed|timed out)"],
+        capture_output=True, text=True)
+    lines = [l for l in r.stdout.splitlines()
+             if l.strip() and not l.startswith("-- No entries")]
+    out["boot_stall"] = {"clean": not lines, "lines": lines[-5:]}
+    return out
+
+
+def cmd_tb_setup():
+    script = "/usr/local/bin/touchbar-t1-setup"
+    if not os.path.exists(script):
+        die(f"{script} not found - is the T1Bridge stack installed?")
+    r = subprocess.run([script], capture_output=True, text=True, timeout=120)
+    return {"exit": r.returncode, "stdout": r.stdout[-4000:],
+            "stderr": r.stderr[-2000:]}
+
+
+def cmd_tb_restart_hw():
+    subprocess.run(["systemctl", "restart", "t1-touchbar-hw.service"],
+                   check=False)
+    r = subprocess.run(["systemctl", "is-active", "t1-touchbar-hw.service"],
+                       capture_output=True, text=True)
+    return {"active": r.stdout.strip()}
+
+
+def cmd_tb_config2():
+    ib = find_ibridge()
+    if not ib:
+        die("iBridge (05ac:8600) not found on USB")
+    path = os.path.join(ib, "bConfigurationValue")
+    with open(path, "w") as f:
+        f.write("2")
+    return {"device": ib, "config": _sysfs_int(path)}
+
+
+def cmd_tb_udev_fix():
+    rule = "/etc/udev/rules.d/39-usbmuxd.rules"
+    with open(rule, "w") as f:
+        f.write(UDEV_SHADOW_RULE)
+    subprocess.run(["udevadm", "control", "--reload"], check=False)
+    ib = find_ibridge()
+    if ib:
+        dev = os.path.basename(ib)
+        subprocess.run(["udevadm", "trigger", "--action=add",
+                        f"/sys/bus/usb/devices/{dev}"], check=False)
+    return {"written": rule, "ibridge": ib}
+
+
+def cmd_tb_tinydfr_remove():
+    removed = []
+    subprocess.run(["systemctl", "disable", "--now", "tiny-dfr.service"],
+                   check=False)
+    for path in ("/etc/systemd/system/tiny-dfr.service",
+                 "/usr/local/bin/tiny-dfr"):
+        if os.path.exists(path):
+            os.unlink(path)
+            removed.append(path)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    return {"removed": removed}
+
+
+def cmd_tb_brightness(level):
+    d = "/sys/class/backlight/acpi_video0"
+    if not os.path.isdir(d):
+        die("/sys/class/backlight/acpi_video0 not present")
+    mx = _sysfs_int(os.path.join(d, "max_brightness"))
+    level = int(level)
+    if not 0 <= level <= (mx or 100):
+        die(f"level {level} out of range 0..{mx}")
+    with open(os.path.join(d, "brightness"), "w") as f:
+        f.write(str(level))
+    return {"device": "acpi_video0", "brightness": level, "max": mx}
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        die("usage: t1-repair <status|sync-mirror|fix-active-meta|restore-keybag|wipe|t1list|diag> ...")
+    cmd, rest = args[0], args[1:]
+    try:
+        if cmd == "status":
+            out = cmd_status()
+        elif cmd == "sync-mirror":
+            out = cmd_sync_mirror()
+        elif cmd == "fix-active-meta":
+            if not rest:
+                die("fix-active-meta needs a generation dir")
+            out = cmd_fix_active_meta(rest[0])
+        elif cmd == "restore-keybag":
+            if not rest:
+                die("restore-keybag needs a generation dir")
+            out = cmd_restore_keybag(rest[0])
+        elif cmd == "wipe":
+            out = cmd_wipe()
+        elif cmd == "t1list":
+            out = t1list_query()
+        elif cmd == "diag":
+            if not rest:
+                die("diag needs on|off")
+            out = cmd_diag(rest[0])
+        elif cmd == "touchbar":
+            out = cmd_touchbar()
+        elif cmd == "tb-setup":
+            out = cmd_tb_setup()
+        elif cmd == "tb-restart-hw":
+            out = cmd_tb_restart_hw()
+        elif cmd == "tb-config2":
+            out = cmd_tb_config2()
+        elif cmd == "tb-udev-fix":
+            out = cmd_tb_udev_fix()
+        elif cmd == "tb-tinydfr-remove":
+            out = cmd_tb_tinydfr_remove()
+        elif cmd == "tb-brightness":
+            if not rest:
+                die("tb-brightness needs a level")
+            out = cmd_tb_brightness(rest[0])
+        else:
+            die(f"unknown command {cmd}")
+    except subprocess.CalledProcessError as e:
+        die(f"{cmd}: {e}")
+    except Exception as e:
+        die(f"{cmd}: {type(e).__name__}: {e}")
+    print(json.dumps(out, indent=1))
+
+
+if __name__ == "__main__":
+    main()

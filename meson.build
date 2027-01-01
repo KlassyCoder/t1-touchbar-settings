@@ -29,7 +29,7 @@ install_data(
 
 install_data(
   'data/49-t1-touchbar-settings.rules',
-  install_dir: get_option('datadir') / 'polkit-1' / 'rules.d',
+  install_dir: get_option('sysconfdir') / 'polkit-1' / 'rules.d',
 )
 
 # fp3gen: builds FP3 mirror blobs (needs glib-2.0 dev at build time).

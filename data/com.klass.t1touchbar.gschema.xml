@@ -4,12 +4,12 @@
     <key name="auto-sync-mirror" type="b">
       <default>false</default>
       <summary>Sync the fprintd mirror automatically</summary>
-      <description>Regenerate the fprintd mirror file from the active T1 catacomb generation on startup (Phase 3 action, key reserved).</description>
+      <description>On startup, if the fprintd mirror is missing or empty while the T1 chip has enrolled identities (the "sudo silently skips the fingerprint prompt" state), regenerate the mirror from the active catacomb generation via the repair helper. The sync runs passwordless through the com.klass.t1touchbar.repair polkit rule and is reported on the Fingerprints page.</description>
     </key>
     <key name="diagnostics-enabled" type="b">
       <default>false</default>
       <summary>Enable T1Bridge diagnostics</summary>
-      <description>Set T1BRIDGE_DIAGNOSTICS=1 for the fingerprint broker (Phase 3 action, key reserved).</description>
+      <description>Mirrors the broker diagnostics switch: T1BRIDGE_DIAGNOSTICS=1 in /etc/t1bridge/diagnostics.conf. The conf file is the source of truth (it is what the broker reads); if the key and the file disagree, the file wins and the switch re-syncs from it.</description>
     </key>
   </schema>
 </schemalist>
