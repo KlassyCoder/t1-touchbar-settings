@@ -190,6 +190,17 @@ class OverwriteTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(os.listdir(self.r.mirror_dir_for("me")), ["a"])
 
+    def test_relay_state(self):
+        for text, want in (
+                ("LoadState=loaded\nActiveState=activating\n"
+                 "SubState=auto-restart\nNRestarts=22\n",
+                 {"load": "loaded", "active": "activating",
+                  "sub": "auto-restart", "restarts": 22}),
+                ("", {"load": "unknown", "active": "unknown", "sub": "",
+                      "restarts": 0})):
+            self.run.return_value = mock.Mock(stdout=text)
+            self.assertEqual(self.r.relay_state(), want)
+
     def test_touch_bar_brightness(self):
         root = os.path.dirname(self.r.CATACOMBS)
         self.r.TB_BACKLIGHT = os.path.join(root, "bl")

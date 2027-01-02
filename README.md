@@ -18,7 +18,7 @@ Install T1Bridge first, for example with
 Then:
 
 ```sh
-sudo apt install ./t1-touchbar-settings_0.2.1_amd64.deb
+sudo apt install ./t1-touchbar-settings_0.2.2_amd64.deb
 ```
 
 Requires python3-gi, GTK4 + libadwaita GIRs, and fprintd (all standard
@@ -43,6 +43,8 @@ explained in plain words, with the raw output under "Technical details".
 - T1Bridge allows three fingerprints and refuses a finger it already
   recognises.
 - Deleting removes the fingerprint from both the T1 chip and Ubuntu's list.
+- **Touch ID status** also reports when the chip stops accepting its key
+  (`t1bridge-keybag.service` keeps failing). Restarting the Mac clears it.
 - **Repair the fingerprint list** appears only when Ubuntu's list and the chip
   disagree. It rebuilds the list from the chip.
 - **Start over** removes all fingerprints, for when adding or using a finger

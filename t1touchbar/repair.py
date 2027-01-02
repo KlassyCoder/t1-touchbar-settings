@@ -121,12 +121,27 @@ def run_async(args, on_done):
     threading.Thread(target=worker, daemon=True).start()
 
 
+# The key relay can fail once or twice at startup and then recover.
+RELAY_RETRIES = 3
+
+
 def check(status):
     """(message, list_needs_repair) for a t1-repair status dict."""
     chip = status.get("chip") or {}
     if chip.get("error"):
         return ("The Touch ID chip isn't responding. Turn the Mac fully off, "
                 "then on again.", False)
+    # Before the list checks: nothing below helps while the chip refuses its key.
+    relay = status.get("relay") or {}
+    if (relay.get("active") == "failed"
+            or (relay.get("active") == "activating"
+                and relay.get("restarts", 0) >= RELAY_RETRIES)):
+        return ("Touch ID has stopped working. Restart the Mac. If that "
+                "doesn't help, turn it fully off, then on again. You don't "
+                "need to remove your fingerprints.", False)
+    if relay.get("active") == "activating":
+        return ("Touch ID is starting. Select Check again at the top in a "
+                "minute.", False)
     chip_fingers = {i["finger"] for i in chip.get("identities", [])}
     listed = set()
     for f in (status.get("mirror") or {}).get("files", []):

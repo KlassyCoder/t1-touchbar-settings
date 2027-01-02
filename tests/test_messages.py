@@ -39,6 +39,21 @@ class TouchIdTest(unittest.TestCase):
         self.assertFalse(self.check(chip={"identities": []})[1])
         self.assertFalse(self.check(chip={"error": "x"})[1])
 
+    def test_key_relay(self):
+        def relay(active, restarts=0):
+            return self.check(relay={"active": active, "restarts": restarts})
+
+        for state in (("activating", 22), ("failed", 0)):
+            self.assertIn("stopped working", relay(*state)[0])
+        # A restart comes first, so no list repair is offered.
+        self.assertFalse(self.check(
+            mirror={"files": []},
+            relay={"active": "activating", "restarts": 22})[1])
+        self.assertIn("starting", relay("activating", 1)[0])
+        # Stopped during a scan, recovered after retries, or not installed.
+        for state in (("inactive", 0), ("active", 5), ("unknown", 0)):
+            self.assertEqual(relay(*state), ("No problems found.", False))
+
     def test_empty_data_in_use(self):
         gens = [{"dir": "/x/pair-a", "no_template": True}]
         self.assertIn("empty", self.check(generations=gens)[0])

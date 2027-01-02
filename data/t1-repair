@@ -47,6 +47,8 @@ BROKER_SOCK = "/run/t1bridge/fingerprint.sock"
 DIAG_CONF = "/etc/t1bridge/diagnostics.conf"
 BROKER_UNIT = "t1-touchid-auth.service"
 FPRINTD_UNIT = "fprintd.service"
+# Loads the fingerprint key into the chip. Every scan fails without it.
+RELAY_UNIT = "t1bridge-keybag.service"
 
 FINGER_NAMES = {
     1: "left-thumb", 2: "left-index-finger", 3: "left-middle-finger",
@@ -197,7 +199,24 @@ def cmd_status():
         r = subprocess.run(["systemctl", "is-active", unit],
                            capture_output=True, text=True)
         out["services"][unit] = r.stdout.strip()
+    out["relay"] = relay_state()
     return out
+
+
+def relay_state():
+    """systemd's view of the key relay. It stops normally during a scan and
+    may fail once or twice at startup, so the restart count matters."""
+    r = subprocess.run(
+        ["systemctl", "show", RELAY_UNIT, "-p", "LoadState",
+         "-p", "ActiveState", "-p", "SubState", "-p", "NRestarts"],
+        capture_output=True, text=True)
+    props = dict(line.split("=", 1) for line in r.stdout.splitlines()
+                 if "=" in line)
+    restarts = props.get("NRestarts", "")
+    return {"load": props.get("LoadState", "unknown"),
+            "active": props.get("ActiveState", "unknown"),
+            "sub": props.get("SubState", ""),
+            "restarts": int(restarts) if restarts.isdigit() else 0}
 
 
 def t1list_query():

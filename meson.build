@@ -1,4 +1,4 @@
-project('t1-touchbar-settings', 'c', version: '0.2.1',
+project('t1-touchbar-settings', 'c', version: '0.2.2',
   license: 'MIT',
   meson_version: '>= 1.3')
 
